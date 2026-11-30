@@ -4,7 +4,6 @@ import {
   Bot,
   Briefcase,
   Loader2,
-  Maximize2,
   Mic,
   MicOff,
   PhoneCall,
@@ -19,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { sendAIChatMessage, synthesizeTTS, transcribeAudio } from '../services/aiChatService';
 import type { CaseRecord, Lang, PageId, RouteState } from '../types';
 import { base64Pcm16ToFloat32, computeRms, float32ToPcm16Base64 } from '../utils/audioUtils';
 import { localizeRecordText, tr } from '../utils/i18n';
@@ -136,8 +136,6 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
   const [liveError, setLiveError] = useState('');
   const [liveLevel, setLiveLevel] = useState(0);
   const [liveAiSpeaking, setLiveAiSpeaking] = useState(false);
-  const [liveInputDraft, setLiveInputDraft] = useState('');
-  const [liveOutputDraft, setLiveOutputDraft] = useState('');
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -237,22 +235,10 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
 
     setTtsLoadingId(msgId);
     try {
-      const res = await fetch('/api/ai/tts', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ text, voiceName, lang }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        onToast(data?.message || tr(lang, 'Nutq sintezi xatosi', 'Ошибка синтеза речи', 'TTS error'));
-        return;
-      }
-      if (data.audioBase64) {
-        audioCacheRef.current.set(cacheKey, data.audioBase64);
-        const player = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
+      const audioBase64 = await synthesizeTTS(text, voiceName, lang, token);
+      if (audioBase64) {
+        audioCacheRef.current.set(cacheKey, audioBase64);
+        const player = new Audio(`data:audio/wav;base64,${audioBase64}`);
         audioPlayerRef.current = player;
         setPlayingMsgId(msgId);
         player.onended = () => setPlayingMsgId(null);
@@ -317,25 +303,19 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
           }
           setInterimTranscript(interim);
         };
-        sr.onerror = () => {
-          stopDictationCleanup();
-        };
-        sr.onend = () => {
-          stopDictationCleanup();
-        };
+        sr.onerror = () => stopDictationCleanup();
+        sr.onend = () => stopDictationCleanup();
         speechRecRef.current = sr;
         sr.start();
         setIsRecording(true);
         setDictationSec(0);
-        dictationTimerRef.current = window.setInterval(() => {
-          setDictationSec((s) => s + 1);
-        }, 1000);
+        dictationTimerRef.current = window.setInterval(() => setDictationSec((s) => s + 1), 1000);
         return;
       } catch {
         speechRecRef.current = null;
       }
     }
-    // Fallback to MediaRecorder
+    // Fallback via MediaRecorder + transcribe service API layer
     if (!navigator.mediaDevices?.getUserMedia) return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -360,17 +340,9 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
             reader.onerror = reject;
             reader.readAsDataURL(blob);
           });
-          const res = await fetch('/api/ai/transcribe', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            },
-            body: JSON.stringify({ audioBase64: base64, mimeType: 'audio/webm', lang }),
-          });
-          const data = await res.json();
-          if (data.text) {
-            setInput((prev) => (prev.trim() ? `${prev.trim()} ${data.text}` : data.text));
+          const text = await transcribeAudio(base64, 'audio/webm', lang, token);
+          if (text) {
+            setInput((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
           }
         } catch {
         } finally {
@@ -418,15 +390,9 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
   };
 
   const startLiveVoice = async () => {
-    if (!aiConfigured) {
-      onToast(tr(lang, 'AI xizmati hozircha sozlanmagan', 'ИИ-сервис не настроен', 'AI service not configured'));
-      return;
-    }
     setVoiceModeOpen(true);
     setLiveStatus('connecting');
     setLiveError('');
-    setLiveInputDraft('');
-    setLiveOutputDraft('');
 
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -443,9 +409,7 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 16000 } });
       liveMicStreamRef.current = stream;
 
-      ws.onopen = () => {
-        setLiveStatus('active');
-      };
+      ws.onopen = () => setLiveStatus('active');
 
       ws.onmessage = async (event) => {
         try {
@@ -470,9 +434,6 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                 }
               };
             }
-          } else if (msg.type === 'transcript') {
-            if (msg.role === 'user') setLiveInputDraft(msg.text);
-            if (msg.role === 'assistant') setLiveOutputDraft(msg.text);
           } else if (msg.type === 'error') {
             setLiveError(msg.message || 'Live AI error');
             setLiveStatus('error');
@@ -523,32 +484,16 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
     if (lower.includes('платформ') || lower.includes('platform') || lower.includes('platforma') || lower.includes('умеет') || lower.includes('nima')) {
       return tr(
         lang,
-        'KIBERJINOYATLAR KATALOGI — bu kiberjinoyatlar bo‘yicha tergov, OSINT, raqamli kriminalistika va huquqiy malakalash o‘quv platformasi. Unda 25 ta JK moddasi, 41 ta sodir etish usuli, interaktiv tergov simulyatori, O‘zbekiston kiberxaritasi, AI bashorat va hisobot generatori mavjud. (AI API arxitekturasi tayyor — GEMINI_API_KEY kutilmoqda).',
-        'KIBERJINOYATLAR KATALOGI — это платформа расследования киберпреступлений, OSINT, цифровой криминалистики и правовой квалификации. Включает 25 статей УК, 41 способ совершения, симулятор расследований, киберкарту Узбекистана, ИИ-прогноз и генератор отчетов. (Архитектура AI API готова к подключению GEMINI_API_KEY).',
-        'KIBERJINOYATLAR KATALOGI is a cybercrime investigation, OSINT, digital forensics, and legal qualification platform. It features 25 Criminal Code articles, 41 methods, case simulator, Uzbekistan cyber threat map, AI forecasting, and report builder. (AI API architecture ready for GEMINI_API_KEY).'
-      );
-    }
-    if (lower.includes('каталог') || lower.includes('catalog') || lower.includes('katalog') || lower.includes('модуль') || lower.includes('стать')) {
-      return tr(
-        lang,
-        'Katalog bo‘limida 25 ta JK moddasi va 41 ta sodir etish usuli jamlangan. Har bir usul bo‘yicha to‘laqonli soatma-soat harakatlar algoritmi, fosh etish kalitlari va tipik xatolar keltirilgan.',
-        'В каталоге собрано 25 статей УК и 41 способ совершения преступлений. Для каждого способа приведены пошаговые алгоритмы действий, ключи к раскрытию и типичные ошибки.',
-        'The Catalog includes 25 Criminal Code articles and 41 methods. Each method provides step-by-step investigation algorithms, clearance keys, and typical investigator mistakes.'
-      );
-    }
-    if (lower.includes('симулятор') || lower.includes('simulator') || lower.includes('simulyator') || lower.includes('кейс') || lower.includes('case')) {
-      return tr(
-        lang,
-        'Tergov simulyatori real kiberjinoyat ishlari (masalan, APK troyanlar, SIM-box, fishing) bo‘yicha interaktiv qarorlar qabul qilish imkonini beradi. Har bir tanlov oqibati va tergov balli hisoblanadi.',
-        'Симулятор расследований позволяет принимать следственные решения по реальным кибер-кейсам (APK-трояны, SIM-box, фишинг). Каждое решение оценивается по влиянию на раскрытие дела.',
-        'The Case Simulator enables interactive decision-making on realistic cyber incidents (APK trojans, SIM-box, phishing). Each decision tracks operational progress and score.'
+        'KIBERJINOYATLAR KATALOGI — bu kiberjinoyatlar bo‘yicha tergov, OSINT, raqamli kriminalistika va huquqiy malakalash o‘quv platformasi. Unda 25 ta JK moddasi, 41 ta sodir etish usuli, interaktiv tergov simulyatori, O‘zbekiston kiberxaritasi, AI bashorat va hisobot generatori mavjud. (Tutor AI arxitekturasi tayyor — GEMINI_API_KEY kutilmoqda).',
+        'KIBERJINOYATLAR KATALOGI — это платформа расследования киберпреступлений, OSINT, цифровой криминалистики и правовой квалификации. Включает 25 статей УК, 41 способ совершения, симулятор расследований, киберкарту Узбекистана, ИИ-прогноз и генератор отчетов. (Архитектура Tutor AI готова к подключению GEMINI_API_KEY).',
+        'KIBERJINOYATLAR KATALOGI is a cybercrime investigation, OSINT, digital forensics, and legal qualification platform. It features 25 Criminal Code articles, 41 methods, case simulator, Uzbekistan cyber threat map, AI forecasting, and report builder. (Tutor AI architecture ready for GEMINI_API_KEY).'
       );
     }
     return tr(
       lang,
-      `Sizning "${q}" savolingiz bo‘yicha: platforma barcha kiber-tergov algoritmlarini, dalillarni SHA-256 muhrlash va ekspertiza savollari konstruktorini qo‘llab-quvvatlaydi. (AI API arxitekturasi tayyor — GEMINI_API_KEY kutilmoqda).`,
-      `По вашему запросу "${q}": платформа поддерживает полные алгоритмы киберрасследований, фиксацию улик SHA-256 и конструктор экспертиз. (Архитектура AI API готова к подключению GEMINI_API_KEY).`,
-      `Regarding your query "${q}": the platform supports complete cyber investigation workflows, SHA-256 evidence sealing, and forensic exam question builders. (AI API architecture ready for GEMINI_API_KEY).`
+      `Sizning "${q}" savolingiz bo‘yicha: platforma va kiberjinoyatlar bo'yicha tتور (tutor) sifatida har bir harakatni bosqichma-bosqich tushuntiraman: 1. Jinoyat kodeksining tegishli moddalarini aniqlash; 2. Raqamli izlar va SHA-256 xeshini fiksatsiya qilish. (Tutor AI arxitekturasi tayyor).`,
+      `По вашему запросу "${q}": как киберкриминалистический тьютор, поясняю: 1. Квалифицируйте инцидент по статьям УК РУз; 2. Зафиксируйте цифровые следы с соблюдением Chain of Custody. (Архитектура Tutor AI готова).`,
+      `Regarding your query "${q}": as your cybercrime investigation tutor, I guide you through step 1: Criminal Code article qualification, and step 2: digital evidence preservation. (Tutor AI architecture ready).`
     );
   };
 
@@ -568,54 +513,40 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
     if (!overridePrompt) setInput('');
     setSending(true);
 
-    if (!aiConfigured) {
-      window.setTimeout(() => {
-        const replyId = `wm_${Date.now()}_a`;
-        const replyText = getLocalAssistantFallback(textToSend);
-        appendMessage({
-          id: replyId,
-          role: 'assistant',
-          text: replyText,
-          timestamp: new Date().toISOString(),
-        });
-        setSending(false);
-        if (autoSpeak && replyText) void speakMessage(replyId, replyText);
-      }, 300);
-      return;
-    }
-
     try {
-      const res = await fetch('/api/ai/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          lang,
-          mode: 'qa',
-          caseId: selectedCaseId || undefined,
+      const resp = await sendAIChatMessage(
+        {
           message: textToSend,
+          mode: 'general',
+          lang,
+          caseId: selectedCaseId || undefined,
           history: messagesRef.current.slice(-10).map((m) => ({ role: m.role, text: m.text })),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        const replyId = `wm_${Date.now()}_a`;
-        const replyText = getLocalAssistantFallback(textToSend);
-        appendMessage({ id: replyId, role: 'assistant', text: replyText, timestamp: new Date().toISOString() });
-        setSending(false);
-        return;
-      }
+        },
+        token
+      );
+
       const replyId = `wm_${Date.now()}_a`;
-      const replyText = String(data.reply || '');
-      appendMessage({ id: replyId, role: 'assistant', text: replyText, timestamp: new Date().toISOString() });
-      logActivity('ai', `AIChatWidget QA: ${textToSend.slice(0, 40)}`);
-      if (autoSpeak && replyText) void speakMessage(replyId, replyText);
+      const replyText = String(resp.reply || getLocalAssistantFallback(textToSend));
+      appendMessage({
+        id: replyId,
+        role: 'assistant',
+        text: replyText,
+        timestamp: new Date().toISOString(),
+      });
+      logActivity('ai', `AIChatWidget Tutor QA: ${textToSend.slice(0, 40)}`);
+
+      if (autoSpeak && replyText) {
+        void speakMessage(replyId, replyText);
+      }
     } catch {
       const replyId = `wm_${Date.now()}_a`;
       const replyText = getLocalAssistantFallback(textToSend);
-      appendMessage({ id: replyId, role: 'assistant', text: replyText, timestamp: new Date().toISOString() });
+      appendMessage({
+        id: replyId,
+        role: 'assistant',
+        text: replyText,
+        timestamp: new Date().toISOString(),
+      });
     } finally {
       setSending(false);
     }
@@ -640,7 +571,7 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 14, scale: 0.95 }}
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-            aria-label={tr(lang, 'Tezkor AI yordamchi', 'Быстрый ИИ-ассистент', 'Quick AI Assistant')}
+            aria-label={tr(lang, 'Kiber-tergov тьютори', 'Тьютор киберрасследований', 'Cyber Investigation Tutor')}
             style={{ zIndex: 2147483001 }}
             className="fixed right-6 bottom-28 flex w-[395px] max-w-[calc(100vw-2rem)] origin-bottom-right flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-solid)] shadow-2xl backdrop-blur-xl"
           >
@@ -652,7 +583,7 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-[var(--text)]">
-                    <span>KIBER AI</span>
+                    <span>TUTOR AI</span>
                     <span
                       className={`inline-block h-1.5 w-1.5 rounded-full ${
                         aiConfigured ? 'bg-[var(--ok)]' : 'bg-[var(--orange)]'
@@ -660,9 +591,7 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                     />
                   </div>
                   <div className="truncate text-[10px] text-[var(--muted)]">
-                    {liveActive
-                      ? tr(lang, 'Jonli ovozli rejim', 'Голосовой режим активен', 'Live voice active')
-                      : tr(lang, 'Tezkor ishchi maslahatchi', 'Оперативный консультант', 'Operational advisor')}
+                    {tr(lang, 'Kiber-tergov тьютори', 'Тьютор по киберрасследованиям', 'Cyber Investigation Tutor')}
                   </div>
                 </div>
               </div>
@@ -773,10 +702,8 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                           ? tr(lang, 'Ulanmoqda...', 'Подключение...', 'Connecting...')
                           : liveStatus === 'active'
                             ? liveAiSpeaking
-                              ? tr(lang, 'AI gapirmoqda', 'ИИ говорит', 'AI speaking')
-                              : liveMuted
-                                ? tr(lang, 'Mikrofon o‘chiq', 'Микрофон выкл.', 'Mic muted')
-                                : tr(lang, 'Tinglamoqda...', 'Слушаю...', 'Listening...')
+                              ? tr(lang, 'Tutor gapirmoqda', 'Тьютор говорит', 'Tutor speaking')
+                              : tr(lang, 'Tinglamoqda...', 'Слушаю...', 'Listening...')
                             : tr(lang, 'Ovozli kanal xatosi', 'Ошибка канала', 'Channel error')}
                       </span>
                     </div>
@@ -794,17 +721,6 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                           </option>
                         ))}
                       </select>
-                      <button
-                        type="button"
-                        onClick={() => setLiveMuted((m) => !m)}
-                        className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${
-                          liveMuted
-                            ? 'border-[var(--orange)] bg-[var(--orange)]/15 text-[var(--orange)]'
-                            : 'border-[var(--line)] bg-[var(--panel)] text-[var(--text)]'
-                        }`}
-                      >
-                        {liveMuted ? <MicOff className="h-3 w-3" /> : <Mic className="h-3 w-3" />}
-                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -839,18 +755,18 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                       <span>
                         {tr(
                           lang,
-                          'Tezkor tergov maslahatchisi',
-                          'Оперативный ИИ-помощник по расследованиям',
-                          'Rapid Investigation Assistant'
+                          'Kiber-tergov тьютори (Gemini API)',
+                          'Тьютор по киберрасследованиям (Gemini API)',
+                          'Cyber Investigation Tutor (Gemini API)'
                         )}
                       </span>
                     </div>
                     <p className="text-[11px] leading-relaxed">
                       {tr(
                         lang,
-                        'JK moddalari, raqamli dalillar, OSINT yoki ekspertiza bo‘yicha yozing yoki tezkor savollarni tanlang.',
-                        'Задайте вопрос по квалификации, цифровым уликам, OSINT или выберите быстрый вопрос ниже.',
-                        'Ask about qualification, digital evidence, OSINT, or choose a quick prompt below.'
+                        'Men sizнинг maxsus kiber-tergov тьюториman. JK moddalari, dalillar va tergov bosqichlari bo‘yicha savol bering.',
+                        'Я ваш специализированный тьютор по киберрасследованиям. Задайте вопрос по квалификации, уликам и методике.',
+                        'I am your specialized cybercrime investigation tutor. Ask me about legal qualification, evidence, and workflows.'
                       )}
                     </p>
                   </div>
@@ -920,7 +836,7 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
               {sending && (
                 <div className="flex items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel2)] px-3 py-2 text-xs text-[var(--secondary-text)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                  <span>{tr(lang, 'Tahlil qilinmoqda...', 'Анализ запроса...', 'Analyzing...')}</span>
+                  <span>{tr(lang, 'Тьютор анализирует...', 'Тьютор анализирует...', 'Tutor analyzing...')}</span>
                 </div>
               )}
               <div ref={messagesEndRef} />
@@ -928,16 +844,6 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
 
             {/* Input Composer */}
             <div className="border-t border-[var(--line)] bg-[var(--panel2)] p-2.5">
-              {!aiConfigured && (
-                <div className="mb-2 rounded-md border border-[var(--orange)]/40 bg-[var(--orange)]/10 px-2 py-1 text-[10px] text-[var(--orange)]">
-                  {tr(
-                    lang,
-                    'GEMINI_API_KEY sozlanmagan (arkitektura tayyor).',
-                    'Ключ GEMINI_API_KEY не настроен (архитектура готова).',
-                    'GEMINI_API_KEY not configured (architecture ready).'
-                  )}
-                </div>
-              )}
               <div className="flex items-end gap-1.5">
                 <button
                   type="button"
@@ -969,7 +875,7 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                       void sendTextMessage();
                     }
                   }}
-                  placeholder={tr(lang, 'Savol yozing...', 'Задайте вопрос...', 'Ask a question...')}
+                  placeholder={tr(lang, 'Тьютордан сўранг...', 'Задайте вопрос тьютору...', 'Ask the investigation tutor...')}
                   className="max-h-24 min-h-[36px] flex-1 resize-none rounded-lg border border-[var(--line)] bg-[var(--input-bg)] px-2.5 py-2 text-xs text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
 
@@ -994,8 +900,8 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
         whileHover={{ scale: 1.08, y: -2 }}
         whileTap={{ scale: 0.92 }}
         onClick={() => setOpen((o) => !o)}
-        aria-label={tr(lang, 'AI yordamchini ochish', 'Открыть ИИ-ассистента', 'Open AI Assistant')}
-        title={tr(lang, 'AI yordamchi', 'ИИ-ассистент', 'AI Assistant')}
+        aria-label={tr(lang, 'AI тьюторни очish', 'Открыть ИИ-тьютора', 'Open AI Tutor')}
+        title={tr(lang, 'Kiber-tergov тьютори', 'Тьютор киберрасследований', 'Cyber Investigation Tutor')}
         style={{
           position: 'fixed',
           right: '24px',
