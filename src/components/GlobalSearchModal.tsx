@@ -104,7 +104,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       } finally {
         if (!cancelled) setLoading(false);
       }
-    }, 180);
+    }, 300);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -267,6 +267,16 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
             }
             className="w-full bg-transparent text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
           />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              title={lang === 'ru' ? 'Очистить поиск' : lang === 'en' ? 'Clear search' : 'Qidiruvni tozalash'}
+              className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--text)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
           {aiConfigured && permissions?.ai_use && query.trim().length > 2 && (
             <button
               type="button"

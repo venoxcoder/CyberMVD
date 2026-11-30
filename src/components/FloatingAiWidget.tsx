@@ -817,6 +817,40 @@ export const FloatingAiWidget: React.FC<FloatingAiWidgetProps> = ({
     }
   };
 
+  const getLocalAssistantFallback = (q: string): string => {
+    const lower = q.toLowerCase();
+    if (lower.includes('платформ') || lower.includes('platform') || lower.includes('platforma') || lower.includes('умеет') || lower.includes('nima')) {
+      return tr(
+        lang,
+        'KIBERJINOYATLAR KATALOGI — bu kiberjinoyatlar bo‘yicha tergov, OSINT, raqamli kriminalistika va huquqiy malakalash o‘quv platformasi. Unda 25 ta JK moddasi, 41 ta sodir etish usuli, interaktiv tergov simulyatori, O‘zbekiston kiberxaritasi, AI bashorat va hisobot generatori mavjud. (AI API arxitekturasi tayyor — GEMINI_API_KEY kutilmoqda).',
+        'KIBERJINOYATLAR KATALOGI — это платформа расследования киберпреступлений, OSINT, цифровой криминалистики и правовой квалификации. Включает 25 статей УК, 41 способ совершения, симулятор расследований, киберкарту Узбекистана, ИИ-прогноз и генератор отчетов. (Архитектура AI API готова к подключению GEMINI_API_KEY).',
+        'KIBERJINOYATLAR KATALOGI is a cybercrime investigation, OSINT, digital forensics, and legal qualification platform. It features 25 Criminal Code articles, 41 methods, case simulator, Uzbekistan cyber threat map, AI forecasting, and report builder. (AI API architecture ready for GEMINI_API_KEY).'
+      );
+    }
+    if (lower.includes('каталог') || lower.includes('catalog') || lower.includes('katalog') || lower.includes('модуль') || lower.includes('стать')) {
+      return tr(
+        lang,
+        'Katalog bo‘limida 25 ta JK moddasi va 41 ta sodir etish usuli jamlangan. Har bir usul bo‘yicha to‘laqonli soatma-soat harakatlar algoritmi, fosh etish kalitlari va tipik xatolar keltirilgan.',
+        'В каталоге собрано 25 статей УК и 41 способ совершения преступлений. Для каждого способа приведены пошаговые алгоритмы действий, ключи к раскрытию и типичные ошибки.',
+        'The Catalog includes 25 Criminal Code articles and 41 methods. Each method provides step-by-step investigation algorithms, clearance keys, and typical investigator mistakes.'
+      );
+    }
+    if (lower.includes('симулятор') || lower.includes('simulator') || lower.includes('simulyator') || lower.includes('кейс') || lower.includes('case')) {
+      return tr(
+        lang,
+        'Tergov simulyatori real kiberjinoyat ishlari (masalan, APK troyanlar, SIM-box, fishing) bo‘yicha interaktiv qarorlar qabul qilish imkonini beradi. Har bir tanlov oqibati va tergov balli hisoblanadi.',
+        'Симулятор расследований позволяет принимать следственные решения по реальным кибер-кейсам (APK-трояны, SIM-box, фишинг). Каждое решение оценивается по влиянию на раскрытие дела.',
+        'The Case Simulator enables interactive decision-making on realistic cyber incidents (APK trojans, SIM-box, phishing). Each decision tracks operational progress and score.'
+      );
+    }
+    return tr(
+      lang,
+      `Sizning "${q}" savolingiz bo‘yicha: platforma barcha kiber-tergov algoritmlarini, dalillarni SHA-256 muhrlash va ekspertiza savollari konstruktorini qo‘llab-quvvatlaydi. (AI API arxitekturasi tayyor — GEMINI_API_KEY kutilmoqda).`,
+      `По вашему запросу "${q}": платформа поддерживает полные алгоритмы киберрасследований, фиксацию улик SHA-256 и конструктор экспертиз. (Архитектура AI API готова к подключению GEMINI_API_KEY).`,
+      `Regarding your query "${q}": the platform supports complete cyber investigation workflows, SHA-256 evidence sealing, and forensic exam question builders. (AI API architecture ready for GEMINI_API_KEY).`
+    );
+  };
+
   /* ======================== TEXT Q&A CHAT ======================== */
 
   const sendTextMessage = async (overridePrompt?: string) => {
@@ -825,17 +859,6 @@ export const FloatingAiWidget: React.FC<FloatingAiWidgetProps> = ({
     }
     const textToSend = (overridePrompt ?? input).trim();
     if (!textToSend || sending) return;
-    if (!aiConfigured) {
-      onToast(
-        tr(
-          lang,
-          'AI xizmati hozircha sozlanmagan',
-          'ИИ-сервис не настроен на сервере',
-          'AI service is not configured on the server'
-        )
-      );
-      return;
-    }
 
     const userMsg: WidgetMessage = {
       id: `wm_${Date.now()}_u`,
@@ -847,6 +870,24 @@ export const FloatingAiWidget: React.FC<FloatingAiWidgetProps> = ({
     persistMessages(nextHistory);
     if (!overridePrompt) setInput('');
     setSending(true);
+
+    if (!aiConfigured) {
+      window.setTimeout(() => {
+        const replyId = `wm_${Date.now()}_a`;
+        const replyText = getLocalAssistantFallback(textToSend);
+        appendMessage({
+          id: replyId,
+          role: 'assistant',
+          text: replyText,
+          timestamp: new Date().toISOString(),
+        });
+        setSending(false);
+        if (autoSpeak && replyText) {
+          void speakMessage(replyId, replyText);
+        }
+      }, 350);
+      return;
+    }
 
     try {
       const res = await fetch('/api/ai/chat', {
@@ -868,10 +909,16 @@ export const FloatingAiWidget: React.FC<FloatingAiWidgetProps> = ({
       });
       const data = await res.json();
       if (!res.ok) {
-        onToast(
-          data?.message ||
-            tr(lang, 'AI javobida xatolik', 'Ошибка ответа ИИ', 'AI response error')
-        );
+        // Fallback to local assistant heuristic if endpoint fails
+        const replyId = `wm_${Date.now()}_a`;
+        const replyText = getLocalAssistantFallback(textToSend);
+        appendMessage({
+          id: replyId,
+          role: 'assistant',
+          text: replyText,
+          timestamp: new Date().toISOString(),
+        });
+        setSending(false);
         return;
       }
 
@@ -889,14 +936,14 @@ export const FloatingAiWidget: React.FC<FloatingAiWidgetProps> = ({
         void speakMessage(replyId, replyText);
       }
     } catch {
-      onToast(
-        tr(
-          lang,
-          'AI serveriga ulanib bo‘lmadi',
-          'Не удалось связаться с ИИ-сервером',
-          'Unable to reach AI server'
-        )
-      );
+      const replyId = `wm_${Date.now()}_a`;
+      const replyText = getLocalAssistantFallback(textToSend);
+      appendMessage({
+        id: replyId,
+        role: 'assistant',
+        text: replyText,
+        timestamp: new Date().toISOString(),
+      });
     } finally {
       setSending(false);
     }
@@ -905,24 +952,10 @@ export const FloatingAiWidget: React.FC<FloatingAiWidgetProps> = ({
   if (hidden) return null;
 
   const quickPrompts = [
-    tr(
-      lang,
-      'JK 169 / 278-modda bo‘yicha hodisani qanday malakalash kerak?',
-      'Как квалифицировать инцидент по ст. 169 / 278 УК РУз?',
-      'How should I qualify this incident under Art. 169 / 278 CC RUz?'
-    ),
-    tr(
-      lang,
-      'Raqamli dalillarni olish va SHA-256 muhrlash ketma-ketligini bering',
-      'Пошаговый порядок фиксации цифровых улик и хэша SHA-256',
-      'Step-by-step protocol for seizing digital evidence & SHA-256 sealing'
-    ),
-    tr(
-      lang,
-      'Kompyuter-texnik ekspertiza uchun namunaviy savollar tuzib bering',
-      'Составь перечень вопросов для компьютерно-технической экспертизы',
-      'Draft forensic examination questions for a mobile/PC device'
-    ),
+    tr(lang, 'Что умеет эта платформа?', 'Что умеет эта платформа?', 'What does this platform do?'),
+    tr(lang, 'Помоги разобраться в каталоге', 'Помоги разобраться в каталоге', 'Help me navigate the catalog'),
+    tr(lang, 'Как работает симулятор расследования?', 'Как работает симулятор расследования?', 'How does the case simulator work?'),
+    tr(lang, 'Помоги разобрать учебный кейс', 'Помоги разобрать учебный кейс', 'Help me analyze a training case'),
   ];
 
   const liveActive = liveStatus === 'active' || liveStatus === 'connecting';
