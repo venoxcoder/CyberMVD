@@ -205,6 +205,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = useCallback(
     async (email: string, password: string) => {
+      localStorage.removeItem('kj_ai_chat_widget_msgs');
       if (!backendAvailable) {
         const demo = createStaticDemoUser('admin', { email, name: email.split('@')[0] || 'Investigator' });
         setToken('static-demo-token');
@@ -238,6 +239,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       badgeNumber: string;
       bootPasscode?: string;
     }) => {
+      localStorage.removeItem('kj_ai_chat_widget_msgs');
       if (!backendAvailable) {
         const demo = createStaticDemoUser('admin', {
           name: params.name,
@@ -271,6 +273,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const registerObserver = useCallback(
     async (params: { name: string; email: string; password: string }) => {
+      localStorage.removeItem('kj_ai_chat_widget_msgs');
       if (!backendAvailable) {
         const demo = createStaticDemoUser('observer', {
           name: params.name,

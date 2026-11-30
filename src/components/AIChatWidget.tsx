@@ -481,6 +481,14 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
 
   const getLocalAssistantFallback = (q: string): string => {
     const lower = q.toLowerCase();
+    if (lower.includes('привет') || lower.includes('салом') || lower.includes('hello') || lower.includes('здрав') || lower.includes('хай') || lower.includes('salom') || lower.includes('qaq') || lower.includes('ассалому') || lower.includes('добрый')) {
+      return tr(
+        lang,
+        'Assalomu alaykum! Men KIBERJINOYATLAR platformasining maxsus kiber-tergov тьюториman. Sizga jinoyatni malakalash, raqamli dalillarni rasmiylashtirish va tergov algoritmlari bo‘yicha yordam berishga tayyorman. Qanday savolingiz bor?',
+        'Здравствуйте! Я ваш специализированный тьютор по киберрасследованиям на платформе KIBERJINOYATLAR. Готов помочь вам с квалификацией преступлений по УК, фиксацией улик и расследованием. Чем могу помочь?',
+        'Hello! I am your cybercrime investigation tutor on the KIBERJINOYATLAR platform. I am ready to assist you with legal qualification, digital evidence, and investigation workflows. How can I help you today?'
+      );
+    }
     if (lower.includes('платформ') || lower.includes('platform') || lower.includes('platforma') || lower.includes('умеет') || lower.includes('nima')) {
       return tr(
         lang,
