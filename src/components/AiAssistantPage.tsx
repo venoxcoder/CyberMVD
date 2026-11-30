@@ -888,10 +888,10 @@ export const AiAssistantPage: React.FC<AiAssistantPageProps> = ({
         const noticeText =
           response.status === 503 && data?.error === 'AI_UNCONFIGURED'
             ? lang === 'ru'
-              ? 'Модуль ИИ подключён к серверному маршруту (/api/ai/chat), но на сервере не задан GEMINI_API_KEY.'
+              ? 'Модуль ИИ подключён к серверному маршруту (/api/ai/chat), но на сервере не задан OPENROUTER_API_KEY.'
               : lang === 'en'
-                ? 'AI endpoint (/api/ai/chat) is active, but GEMINI_API_KEY is not configured on the server.'
-                : 'AI server marshruti tayyor, biroq serverda GEMINI_API_KEY sozlanmagan.'
+                ? 'AI endpoint (/api/ai/chat) is active, but OPENROUTER_API_KEY is not configured on the server.'
+                : 'AI server marshruti tayyor, biroq serverda OPENROUTER_API_KEY sozlanmagan.'
             : data?.message || (lang === 'ru' ? 'Ошибка запроса к ИИ.' : lang === 'en' ? 'AI request failed.' : 'AI so‘rovida xatolik.');
 
         const sysMsg: ChatMessage = {
@@ -909,7 +909,7 @@ export const AiAssistantPage: React.FC<AiAssistantPageProps> = ({
       }
 
       const aiMsgId = `m_${Date.now()}_a`;
-      const aiText = String(data.text || '');
+      const aiText = String(data.reply ?? data.text ?? '');
       const aiMsg: ChatMessage = {
         id: aiMsgId,
         role: 'assistant',

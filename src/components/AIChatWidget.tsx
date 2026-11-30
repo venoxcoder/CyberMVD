@@ -1,24 +1,32 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertTriangle,
   Bot,
   Briefcase,
   Loader2,
   Mic,
   MicOff,
+  Minus,
   PhoneCall,
   PhoneOff,
   Radio,
+  RotateCcw,
   Send,
   Sparkles,
   Square,
-  Trash2,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { sendAIChatMessage, synthesizeTTS, transcribeAudio } from '../services/aiChatService';
+import {
+  AIChatApiError,
+  sendAIChatMessage,
+  synthesizeTTS,
+  transcribeAudio,
+} from '../services/aiChatService';
 import type { CaseRecord, Lang, PageId, RouteState } from '../types';
 import { base64Pcm16ToFloat32, computeRms, float32ToPcm16Base64 } from '../utils/audioUtils';
 import { localizeRecordText, tr } from '../utils/i18n';
@@ -46,6 +54,15 @@ interface AIChatWidgetProps {
 
 const VOICE_OPTIONS: VoicePersona[] = ['Zephyr', 'Kore', 'Puck', 'Charon', 'Fenrir'];
 const STORAGE_KEY = 'kj_ai_chat_widget_msgs';
+const MAX_STORED_MESSAGES = 30;
+const MAX_HISTORY_TO_SEND = 10;
+
+interface WidgetChatError {
+  code: string;
+  status: number;
+  message: string;
+  retryPrompt?: string;
+}
 
 interface SpeechRecognitionResultAlternativeLike {
   transcript: string;
@@ -94,17 +111,20 @@ function getSpeechRecognitionCtor(): (new () => BrowserSpeechRecognition) | null
 export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
   lang,
   route,
-  onNavigate,
   onToast,
 }) => {
-  const { token, aiConfigured: ctxAiConfigured, apiFetch } = useAuth();
+  const { user, token, aiConfigured: ctxAiConfigured, apiFetch } = useAuth();
   const [open, setOpen] = useState(false);
   const [aiConfigured, setAiConfigured] = useState(ctxAiConfigured);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
   const [messages, setMessages] = useState<WidgetMessage[]>(() =>
-    lsJSON<WidgetMessage[]>(STORAGE_KEY, [])
+    lsJSON<WidgetMessage[]>(STORAGE_KEY, []).slice(-MAX_STORED_MESSAGES)
   );
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [chatError, setChatError] = useState<WidgetChatError | null>(null);
 
   // Authorized case context
   const [accessibleCases, setAccessibleCases] = useState<CaseRecord[]>([]);
@@ -147,6 +167,10 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const messagesRef = useRef<WidgetMessage[]>(messages);
+  const sendingRef = useRef(false);
+  const lastSubmitRef = useRef<{ text: string; ts: number }>({ text: '', ts: 0 });
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const prevUserIdRef = useRef<string | undefined>(user?.id);
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -163,6 +187,30 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
   useEffect(() => {
     setAiConfigured(ctxAiConfigured);
   }, [ctxAiConfigured]);
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevUserIdRef.current !== user?.id) {
+      prevUserIdRef.current = user?.id;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      sendingRef.current = false;
+      setSending(false);
+      setChatError(null);
+      setMessages([]);
+      messagesRef.current = [];
+    }
+  }, [user?.id]);
 
   useEffect(() => {
     if (!open || !token) return;
@@ -183,6 +231,7 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
 
   useEffect(() => {
     return () => {
+      abortControllerRef.current?.abort();
       stopAudioPlayback();
       stopDictationCleanup();
       stopLiveVoice();
@@ -193,10 +242,10 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
     if (open) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [open, messages.length, sending]);
+  }, [open, messages.length, sending, chatError]);
 
   const persistMessages = (next: WidgetMessage[]) => {
-    const trimmed = next.slice(-40);
+    const trimmed = next.slice(-MAX_STORED_MESSAGES);
     setMessages(trimmed);
     messagesRef.current = trimmed;
     lsSetJSON(STORAGE_KEY, trimmed);
@@ -204,6 +253,16 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
 
   const appendMessage = (msg: WidgetMessage) => {
     persistMessages([...messagesRef.current, msg]);
+  };
+
+  const startNewDialogue = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    sendingRef.current = false;
+    setSending(false);
+    setChatError(null);
+    stopAudioPlayback();
+    persistMessages([]);
   };
 
   const stopAudioPlayback = () => {
@@ -479,47 +538,195 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
 
   let nextPlayTimeRef = { current: 0 };
 
-  const getLocalAssistantFallback = (q: string): string => {
-    const lower = q.toLowerCase();
-    if (lower.includes('привет') || lower.includes('салом') || lower.includes('hello') || lower.includes('здрав') || lower.includes('хай') || lower.includes('salom') || lower.includes('qaq') || lower.includes('ассалому') || lower.includes('добрый')) {
-      return tr(
-        lang,
-        'Assalomu alaykum! Men KIBERJINOYATLAR platformasining maxsus kiber-tergov тьюториman. Sizga jinoyatni malakalash, raqamli dalillarni rasmiylashtirish va tergov algoritmlari bo‘yicha yordam berishga tayyorman. Qanday savolingiz bor?',
-        'Здравствуйте! Я ваш специализированный тьютор по киберрасследованиям на платформе KIBERJINOYATLAR. Готов помочь вам с квалификацией преступлений по УК, фиксацией улик и расследованием. Чем могу помочь?',
-        'Hello! I am your cybercrime investigation tutor on the KIBERJINOYATLAR platform. I am ready to assist you with legal qualification, digital evidence, and investigation workflows. How can I help you today?'
-      );
+  const formatChatError = (err: unknown, retryPrompt: string): WidgetChatError => {
+    if (err instanceof AIChatApiError) {
+      if (err.code === 'NETWORK_OFFLINE' || err.code === 'NETWORK_ERROR') {
+        return {
+          code: err.code,
+          status: err.status,
+          retryPrompt,
+          message: tr(
+            lang,
+            'Internetga ulanish yo‘q yoki tarmoq xatosi yuz berdi. Ulanishni tekshirib qayta urining.',
+            'Нет подключения к интернету или возникла сетевая ошибка. Проверьте соединение и повторите попытку.',
+            'No internet connection or network error. Check your connection and try again.'
+          ),
+        };
+      }
+      if (err.code === 'AI_UNCONFIGURED') {
+        return {
+          code: err.code,
+          status: 503,
+          retryPrompt,
+          message: tr(
+            lang,
+            'Serverda OPENROUTER_API_KEY sozlanmagan (503). Backend muhitiga kalitni qo‘shing.',
+            'На сервере не настроен секрет OPENROUTER_API_KEY (503). Добавьте ключ в переменные окружения сервера.',
+            'OPENROUTER_API_KEY is not configured on the server (503). Set it in the backend environment.'
+          ),
+        };
+      }
+      if (err.code === 'BACKEND_UNAVAILABLE') {
+        return {
+          code: err.code,
+          status: 503,
+          retryPrompt,
+          message: tr(
+            lang,
+            'Server endpointi (/api/ai/chat) mavjud emas. Statik rejimda AI ishlamaydi — backend serverni ishga tushiring.',
+            'Серверный endpoint (/api/ai/chat) недоступен. Для работы AI через OpenRouter запустите backend-сервер.',
+            'Server endpoint (/api/ai/chat) is unavailable. Start the backend server with OPENROUTER_API_KEY.'
+          ),
+        };
+      }
+      if (err.code === 'OPENROUTER_401') {
+        return {
+          code: err.code,
+          status: 401,
+          retryPrompt,
+          message: tr(
+            lang,
+            'OpenRouter API kaliti rad etildi (401). Serverdagi OPENROUTER_API_KEY qiymatini tekshiring.',
+            'Ошибка авторизации OpenRouter API (401). Проверьте корректность OPENROUTER_API_KEY на сервере.',
+            'OpenRouter API authorization failed (401). Verify OPENROUTER_API_KEY on the server.'
+          ),
+        };
+      }
+      if (err.code === 'OPENROUTER_402') {
+        return {
+          code: err.code,
+          status: 402,
+          retryPrompt,
+          message: tr(
+            lang,
+            'OpenRouter hisobida limit yoki mablag‘ yetarli emas (402).',
+            'Недостаточно средств или исчерпан лимит OpenRouter (402 Payment Required).',
+            'Insufficient credits or OpenRouter billing limit reached (402).'
+          ),
+        };
+      }
+      if (err.code === 'OPENROUTER_429') {
+        return {
+          code: err.code,
+          status: 429,
+          retryPrompt,
+          message: tr(
+            lang,
+            'OpenRouter so‘rovlar limiti oshib ketdi (429). Bir necha soniyadan so‘ng qayta urinib ko‘ring.',
+            'Превышен лимит запросов к OpenRouter (429 Too Many Requests). Подождите несколько секунд и повторите.',
+            'OpenRouter rate limit exceeded (429). Please wait a few seconds and retry.'
+          ),
+        };
+      }
+      if (err.status >= 500 || err.code === 'OPENROUTER_500' || err.code === 'OPENROUTER_TIMEOUT' || err.code === 'OPENROUTER_NETWORK') {
+        return {
+          code: err.code,
+          status: err.status || 500,
+          retryPrompt,
+          message: tr(
+            lang,
+            `AI xizmati vaqtincha javob bermayapti (${err.status || 500}). Keyinroq qayta urining.`,
+            `Временная ошибка сервера OpenRouter (${err.status || 500}). Попробуйте повторить запрос.`,
+            `Upstream OpenRouter server error (${err.status || 500}). Please try again shortly.`
+          ),
+        };
+      }
+      if (err.code === 'AUTH_REQUIRED' || err.code === 'INVALID_SESSION') {
+        return {
+          code: err.code,
+          status: 401,
+          retryPrompt,
+          message: tr(
+            lang,
+            'AI so‘rovi uchun tizimga qayta kirishingiz kerak (401).',
+            'Сессия недействительна или истекла (401). Войдите в систему заново.',
+            'Session expired or invalid (401). Please sign in again.'
+          ),
+        };
+      }
+      return {
+        code: err.code,
+        status: err.status,
+        retryPrompt,
+        message: err.message,
+      };
     }
-    if (lower.includes('платформ') || lower.includes('platform') || lower.includes('platforma') || lower.includes('умеет') || lower.includes('nima')) {
-      return tr(
-        lang,
-        'KIBERJINOYATLAR KATALOGI — bu kiberjinoyatlar bo‘yicha tergov, OSINT, raqamli kriminalistika va huquqiy malakalash o‘quv platformasi. Unda 25 ta JK moddasi, 41 ta sodir etish usuli, interaktiv tergov simulyatori, O‘zbekiston kiberxaritasi, AI bashorat va hisobot generatori mavjud. (Tutor AI arxitekturasi tayyor — GEMINI_API_KEY kutilmoqda).',
-        'KIBERJINOYATLAR KATALOGI — это платформа расследования киберпреступлений, OSINT, цифровой криминалистики и правовой квалификации. Включает 25 статей УК, 41 способ совершения, симулятор расследований, киберкарту Узбекистана, ИИ-прогноз и генератор отчетов. (Архитектура Tutor AI готова к подключению GEMINI_API_KEY).',
-        'KIBERJINOYATLAR KATALOGI is a cybercrime investigation, OSINT, digital forensics, and legal qualification platform. It features 25 Criminal Code articles, 41 methods, case simulator, Uzbekistan cyber threat map, AI forecasting, and report builder. (Tutor AI architecture ready for GEMINI_API_KEY).'
-      );
-    }
-    return tr(
-      lang,
-      `Sizning "${q}" savolingiz bo‘yicha: platforma va kiberjinoyatlar bo'yicha tتور (tutor) sifatida har bir harakatni bosqichma-bosqich tushuntiraman: 1. Jinoyat kodeksining tegishli moddalarini aniqlash; 2. Raqamli izlar va SHA-256 xeshini fiksatsiya qilish. (Tutor AI arxitekturasi tayyor).`,
-      `По вашему запросу "${q}": как киберкриминалистический тьютор, поясняю: 1. Квалифицируйте инцидент по статьям УК РУз; 2. Зафиксируйте цифровые следы с соблюдением Chain of Custody. (Архитектура Tutor AI готова).`,
-      `Regarding your query "${q}": as your cybercrime investigation tutor, I guide you through step 1: Criminal Code article qualification, and step 2: digital evidence preservation. (Tutor AI architecture ready).`
-    );
+
+    return {
+      code: 'UNKNOWN_ERROR',
+      status: 500,
+      retryPrompt,
+      message: err instanceof Error ? err.message : tr(lang, 'AI so‘rovida xatolik.', 'Ошибка запроса к ИИ.', 'AI request failed.'),
+    };
   };
 
-  const sendTextMessage = async (overridePrompt?: string) => {
+  const sendTextMessage = async (overridePrompt?: string, options?: { isRetry?: boolean }) => {
     if (isRecording) stopDictationCleanup();
     const textToSend = (overridePrompt ?? input).trim();
-    if (!textToSend || sending) return;
+    if (!textToSend || sendingRef.current) return;
 
-    const userMsg: WidgetMessage = {
-      id: `wm_${Date.now()}_u`,
-      role: 'user',
-      text: textToSend,
-      timestamp: new Date().toISOString(),
-    };
-    const nextHistory = [...messagesRef.current, userMsg];
-    persistMessages(nextHistory);
-    if (!overridePrompt) setInput('');
+    const now = Date.now();
+    if (
+      !options?.isRetry &&
+      lastSubmitRef.current.text === textToSend &&
+      now - lastSubmitRef.current.ts < 1500
+    ) {
+      return;
+    }
+    lastSubmitRef.current = { text: textToSend, ts: now };
+
+    if (!isOnline) {
+      setChatError({
+        code: 'NETWORK_OFFLINE',
+        status: 0,
+        retryPrompt: textToSend,
+        message: tr(
+          lang,
+          'Internetga ulanish yo‘q. Tarmoq tiklangach qayta urinib ko‘ring.',
+          'Нет подключения к интернету. Проверьте соединение и повторите попытку.',
+          'You appear to be offline. Reconnect and try again.'
+        ),
+      });
+      return;
+    }
+
+    if (!token || token === 'static-demo-token') {
+      setChatError({
+        code: 'BACKEND_UNAVAILABLE',
+        status: 503,
+        retryPrompt: textToSend,
+        message: tr(
+          lang,
+          'Haqiqiy AI uchun faol server sessiyasi va OPENROUTER_API_KEY talab qilinadi.',
+          'Для работы настоящего ИИ через OpenRouter требуется активная серверная сессия и OPENROUTER_API_KEY.',
+          'Real AI requires an active backend server session with OPENROUTER_API_KEY.'
+        ),
+      });
+      return;
+    }
+
+    setChatError(null);
+
+    const priorHistory = messagesRef.current
+      .slice(-MAX_HISTORY_TO_SEND)
+      .map((m) => ({ role: m.role, text: m.text }));
+
+    if (!options?.isRetry) {
+      const userMsg: WidgetMessage = {
+        id: `wm_${Date.now()}_u`,
+        role: 'user',
+        text: textToSend,
+        timestamp: new Date().toISOString(),
+      };
+      persistMessages([...messagesRef.current, userMsg]);
+      if (!overridePrompt) setInput('');
+    }
+
+    sendingRef.current = true;
     setSending(true);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
       const resp = await sendAIChatMessage(
@@ -528,34 +735,38 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
           mode: 'general',
           lang,
           caseId: selectedCaseId || undefined,
-          history: messagesRef.current.slice(-10).map((m) => ({ role: m.role, text: m.text })),
+          history: priorHistory,
         },
-        token
+        token,
+        controller.signal
       );
 
+      if (controller.signal.aborted) return;
+
       const replyId = `wm_${Date.now()}_a`;
-      const replyText = String(resp.reply || getLocalAssistantFallback(textToSend));
+      const replyText = String(resp.reply || '').trim();
       appendMessage({
         id: replyId,
         role: 'assistant',
         text: replyText,
         timestamp: new Date().toISOString(),
       });
-      logActivity('ai', `AIChatWidget Tutor QA: ${textToSend.slice(0, 40)}`);
+      setAiConfigured(true);
+      logActivity('ai', `AIChatWidget OpenRouter QA: ${textToSend.slice(0, 40)}`);
 
       if (autoSpeak && replyText) {
         void speakMessage(replyId, replyText);
       }
-    } catch {
-      const replyId = `wm_${Date.now()}_a`;
-      const replyText = getLocalAssistantFallback(textToSend);
-      appendMessage({
-        id: replyId,
-        role: 'assistant',
-        text: replyText,
-        timestamp: new Date().toISOString(),
-      });
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return;
+      }
+      setChatError(formatChatError(err, textToSend));
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -581,7 +792,7 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
             aria-label={tr(lang, 'Kiber-tergov тьютори', 'Тьютор киберрасследований', 'Cyber Investigation Tutor')}
             style={{ zIndex: 2147483001 }}
-            className="fixed right-6 bottom-28 flex w-[395px] max-w-[calc(100vw-2rem)] origin-bottom-right flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-solid)] shadow-2xl backdrop-blur-xl"
+            className="fixed right-6 bottom-28 flex max-h-[calc(100dvh-8rem)] w-[385px] max-w-[calc(100vw-2rem)] origin-bottom-right flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-solid)] shadow-2xl backdrop-blur-xl"
           >
             {/* Header */}
             <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--panel2)] px-3.5 py-2.5">
@@ -591,15 +802,26 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-[var(--text)]">
-                    <span>TUTOR AI</span>
+                    <span>KIBER AI</span>
                     <span
+                      title={
+                        !isOnline
+                          ? tr(lang, 'Oflayn', 'Нет сети', 'Offline')
+                          : aiConfigured
+                            ? tr(lang, 'Tayyor', 'Подключен', 'Ready')
+                            : tr(lang, 'Sozlanmagan', 'Не настроен', 'Unconfigured')
+                      }
                       className={`inline-block h-1.5 w-1.5 rounded-full ${
-                        aiConfigured ? 'bg-[var(--ok)]' : 'bg-[var(--orange)]'
+                        !isOnline
+                          ? 'bg-[var(--red)]'
+                          : aiConfigured
+                            ? 'bg-[var(--ok)]'
+                            : 'bg-[var(--orange)]'
                       }`}
                     />
                   </div>
                   <div className="truncate text-[10px] text-[var(--muted)]">
-                    {tr(lang, 'Kiber-tergov тьютори', 'Тьютор по киберрасследованиям', 'Cyber Investigation Tutor')}
+                    {tr(lang, 'O‘quv AI yordamchisi', 'Учебный AI-ассистент', 'Educational AI Assistant')}
                   </div>
                 </div>
               </div>
@@ -624,19 +846,26 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                   {liveActive ? <PhoneOff className="h-3.5 w-3.5" /> : <PhoneCall className="h-3.5 w-3.5" />}
                   <span>{tr(lang, 'Ovoz', 'Голос', 'Voice')}</span>
                 </button>
-                {messages.length > 0 && (
+                {(messages.length > 0 || chatError) && (
                   <button
                     type="button"
-                    onClick={() => {
-                      stopAudioPlayback();
-                      persistMessages([]);
-                    }}
-                    title={tr(lang, 'Tarixni tozalash', 'Очистить диалог', 'Clear chat')}
-                    className="rounded-lg border border-[var(--line)] bg-[var(--panel)] p-1.5 text-[var(--secondary-text)] hover:border-[var(--red)] hover:text-[var(--red)]"
+                    onClick={startNewDialogue}
+                    title={tr(lang, 'Yangi suhbat', 'Новый диалог', 'New dialogue')}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--panel)] px-2 py-1 text-[11px] font-semibold text-[var(--secondary-text)] hover:border-[var(--accent)] hover:text-[var(--text)]"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <RotateCcw className="h-3 w-3" />
+                    <span className="hidden sm:inline">{tr(lang, 'Yangi', 'Новый', 'New')}</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setOpen(false)}
+                  title={tr(lang, 'Yig‘ish', 'Свернуть', 'Minimize')}
+                  aria-label={tr(lang, 'Yig‘ish', 'Свернуть', 'Minimize')}
+                  className="rounded-lg border border-[var(--line)] bg-[var(--panel)] p-1.5 text-[var(--secondary-text)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -754,7 +983,21 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
             </AnimatePresence>
 
             {/* Messages Viewport */}
-            <div className="h-[290px] space-y-2.5 overflow-y-auto p-3">
+            <div className="h-[310px] space-y-2.5 overflow-y-auto p-3">
+              {!isOnline && (
+                <div className="flex items-center gap-2 rounded-xl border border-[var(--orange)]/40 bg-[var(--orange)]/10 px-3 py-2 text-[11px] text-[var(--text)]">
+                  <WifiOff className="h-3.5 w-3.5 shrink-0 text-[var(--orange)]" />
+                  <span>
+                    {tr(
+                      lang,
+                      'Tarmoq ulanishi yo‘q. AI javoblari uchun internet kerak.',
+                      'Нет подключения к сети. Для работы AI требуется интернет.',
+                      'No network connection. Internet access is required for AI replies.'
+                    )}
+                  </span>
+                </div>
+              )}
+
               {messages.length === 0 ? (
                 <div className="space-y-2.5 py-2">
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--panel2)]/70 p-3 text-xs text-[var(--secondary-text)]">
@@ -763,18 +1006,18 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                       <span>
                         {tr(
                           lang,
-                          'Kiber-tergov тьютори (Gemini API)',
-                          'Тьютор по киберрасследованиям (Gemini API)',
-                          'Cyber Investigation Tutor (Gemini API)'
+                          'KIBERJINOYATLAR AI yordamchisi',
+                          'Интеллектуальный ассистент KIBERJINOYATLAR',
+                          'KIBERJINOYATLAR AI Assistant'
                         )}
                       </span>
                     </div>
                     <p className="text-[11px] leading-relaxed">
                       {tr(
                         lang,
-                        'Men sizнинг maxsus kiber-tergov тьюториman. JK moddalari, dalillar va tergov bosqichlari bo‘yicha savol bering.',
-                        'Я ваш специализированный тьютор по киберрасследованиям. Задайте вопрос по квалификации, уликам и методике.',
-                        'I am your specialized cybercrime investigation tutor. Ask me about legal qualification, evidence, and workflows.'
+                        'Men KIBERJINOYATLAR KATALOGI platformasining o‘quv AI-yordamchisiman. Bo‘limlar, JK moddalari, o‘quv keyslar va tergov algoritmlari bo‘yicha savol bering.',
+                        'Я интеллектуальный учебный ассистент платформы KIBERJINOYATLAR KATALOGI. Помогу с навигацией по разделам, каталогом статей УК, разбором кейсов и алгоритмами расследования.',
+                        'I am the educational AI assistant of KIBERJINOYATLAR KATALOGI. Ask me about platform sections, Criminal Code articles, training cases, and investigation workflows.'
                       )}
                     </p>
                   </div>
@@ -784,8 +1027,9 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                       <button
                         key={q}
                         type="button"
+                        disabled={sending}
                         onClick={() => void sendTextMessage(q)}
-                        className="block w-full rounded-lg border border-[var(--line)] bg-[var(--panel2)] px-2.5 py-2 text-left text-[11px] font-medium text-[var(--secondary-text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
+                        className="block w-full rounded-lg border border-[var(--line)] bg-[var(--panel2)] px-2.5 py-2 text-left text-[11px] font-medium text-[var(--secondary-text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:opacity-50"
                       >
                         {q}
                       </button>
@@ -842,9 +1086,48 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
               )}
 
               {sending && (
-                <div className="flex items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel2)] px-3 py-2 text-xs text-[var(--secondary-text)]">
+                <div className="flex items-center gap-2 rounded-xl border border-[var(--accent)]/30 bg-[var(--panel2)] px-3 py-2 text-xs text-[var(--secondary-text)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                  <span>{tr(lang, 'Тьютор анализирует...', 'Тьютор анализирует...', 'Tutor analyzing...')}</span>
+                  <span>{tr(lang, 'Javob generatsiya qilinmoqda...', 'Генерация ответа...', 'Generating response...')}</span>
+                </div>
+              )}
+
+              {chatError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[var(--red)]/45 bg-[var(--red)]/10 p-3 text-xs text-[var(--text)]"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--red)]" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-bold text-[var(--red)]">
+                        {tr(lang, 'AI so‘rov xatosi', 'Ошибка AI-запроса', 'AI Request Error')}
+                        {chatError.status > 0 ? ` (${chatError.status})` : ''}
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--secondary-text)]">
+                        {chatError.message}
+                      </p>
+                      <div className="mt-2 flex items-center gap-2">
+                        {chatError.retryPrompt && (
+                          <button
+                            type="button"
+                            disabled={sending}
+                            onClick={() => void sendTextMessage(chatError.retryPrompt, { isRetry: true })}
+                            className="rounded-md border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] hover:border-[var(--accent)] disabled:opacity-50"
+                          >
+                            {tr(lang, 'Qayta urinish', 'Повторить', 'Retry')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setChatError(null)}
+                          className="rounded-md border border-[var(--line)] bg-[var(--panel)] px-2.5 py-1 text-[11px] font-medium text-[var(--secondary-text)] hover:text-[var(--text)]"
+                        >
+                          {tr(lang, 'Yopish', 'Скрыть', 'Dismiss')}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )}
               <div ref={messagesEndRef} />

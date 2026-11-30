@@ -74,6 +74,166 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function getOpenRouterApiKey(): string | null {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey || apiKey === 'YOUR_OPENROUTER_API_KEY' || apiKey === 'MY_OPENROUTER_API_KEY') {
+    return null;
+  }
+  return apiKey;
+}
+
+function getOpenRouterBaseUrl(): string {
+  const raw = process.env.OPENROUTER_BASE_URL?.trim();
+  if (!raw) return 'https://openrouter.ai/api/v1';
+  return raw.replace(/\/+$/, '');
+}
+
+function isAnyAiConfigured(): boolean {
+  return Boolean(getOpenRouterApiKey() || getGeminiClient());
+}
+
+interface OpenRouterMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+class OpenRouterUpstreamError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'OpenRouterUpstreamError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function callOpenRouterChat(params: {
+  apiKey: string;
+  messages: OpenRouterMessage[];
+  referer?: string;
+  timeoutMs?: number;
+}): Promise<{ text: string; model: string; tokensUsed?: number }> {
+  const baseUrl = getOpenRouterBaseUrl();
+  const endpoint = `${baseUrl}/chat/completions`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 35000);
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': params.referer || 'http://localhost:3000',
+        'X-Title': 'KIBERJINOYATLAR KATALOGI',
+      },
+      body: JSON.stringify({
+        model: 'openrouter/free',
+        messages: params.messages,
+        temperature: 0.5,
+        max_tokens: 1400,
+      }),
+    });
+
+    const rawText = await response.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    } catch {
+      data = {};
+    }
+
+    if (!response.ok) {
+      const apiErr = (data.error as { message?: string } | undefined)?.message;
+      if (response.status === 401) {
+        throw new OpenRouterUpstreamError(
+          401,
+          'OPENROUTER_401',
+          apiErr || 'OpenRouter API отклонил ключ авторизации (401 Unauthorized).'
+        );
+      }
+      if (response.status === 402) {
+        throw new OpenRouterUpstreamError(
+          402,
+          'OPENROUTER_402',
+          apiErr || 'Недостаточно средств или исчерпан лимит OpenRouter (402 Payment Required).'
+        );
+      }
+      if (response.status === 429) {
+        throw new OpenRouterUpstreamError(
+          429,
+          'OPENROUTER_429',
+          apiErr || 'Превышен лимит запросов к OpenRouter (429 Too Many Requests). Повторите попытку позже.'
+        );
+      }
+      if (response.status >= 500) {
+        throw new OpenRouterUpstreamError(
+          500,
+          'OPENROUTER_500',
+          apiErr || `Ошибка сервера OpenRouter (${response.status}). Повторите запрос позже.`
+        );
+      }
+      throw new OpenRouterUpstreamError(
+        response.status,
+        'OPENROUTER_ERROR',
+        apiErr || `Ошибка OpenRouter API (${response.status}).`
+      );
+    }
+
+    const choices = Array.isArray(data.choices) ? data.choices : [];
+    const firstChoice = choices[0] as
+      | { message?: { content?: string | Array<{ type?: string; text?: string }> } }
+      | undefined;
+    const rawContent = firstChoice?.message?.content;
+
+    let replyText = '';
+    if (typeof rawContent === 'string') {
+      replyText = rawContent.trim();
+    } else if (Array.isArray(rawContent)) {
+      replyText = rawContent
+        .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+        .join('')
+        .trim();
+    }
+
+    if (!replyText) {
+      throw new OpenRouterUpstreamError(
+        500,
+        'OPENROUTER_EMPTY',
+        'OpenRouter вернул пустой ответ. Попробуйте переформулировать запрос.'
+      );
+    }
+
+    const usage = data.usage as { total_tokens?: number } | undefined;
+    return {
+      text: replyText,
+      model: typeof data.model === 'string' && data.model ? data.model : 'openrouter/free',
+      tokensUsed: typeof usage?.total_tokens === 'number' ? usage.total_tokens : undefined,
+    };
+  } catch (err: unknown) {
+    if (err instanceof OpenRouterUpstreamError) {
+      throw err;
+    }
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new OpenRouterUpstreamError(
+        504,
+        'OPENROUTER_TIMEOUT',
+        'Превышено время ожидания ответа от OpenRouter API.'
+      );
+    }
+    throw new OpenRouterUpstreamError(
+      502,
+      'OPENROUTER_NETWORK',
+      'Не удалось подключиться к OpenRouter API. Проверьте сетевое соединение сервера.'
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function isPrivateOrReservedIPv4(ip: string): boolean {
   const parts = ip.split('.').map(Number);
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
@@ -218,13 +378,16 @@ async function createServer() {
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
-    const ai = getGeminiClient();
+    const openrouterConfigured = Boolean(getOpenRouterApiKey());
+    const geminiConfigured = Boolean(getGeminiClient());
     const store = loadStore();
     res.json({
       ok: true,
-      aiConfigured: Boolean(ai),
+      aiConfigured: openrouterConfigured || geminiConfigured,
+      openrouterConfigured,
+      geminiConfigured,
       bootstrapClaimed: store.bootstrapClaimed,
-      model: 'gemini-4-hydrogen',
+      model: openrouterConfigured ? 'openrouter/free' : 'gemini-4-hydrogen',
     });
   });
 
@@ -235,7 +398,7 @@ async function createServer() {
     res.json({
       bootstrapClaimed: store.bootstrapClaimed,
       requiresBootPasscode: Boolean(process.env.ADMIN_BOOT_PASSCODE?.trim()),
-      aiConfigured: Boolean(getGeminiClient()),
+      aiConfigured: isAnyAiConfigured(),
     });
   });
 
@@ -2141,16 +2304,7 @@ async function createServer() {
 
   /* ======================== AI & OSINT (AUTHENTICATED + PERMISSIONED) ======================== */
 
-  app.post('/api/ai/chat', requireAuth, requirePermission('ai_use'), async (req: AuthenticatedRequest, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'AI_UNCONFIGURED',
-        message: 'GEMINI_API_KEY is not configured on the server.',
-      });
-      return;
-    }
-
+  app.post('/api/ai/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const {
         message,
@@ -2173,9 +2327,36 @@ async function createServer() {
         return;
       }
 
+      const trimmedMessage = message.trim().slice(0, 12000);
+      const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+      const hasCaseId = typeof caseId === 'string' && caseId.trim().length > 0;
+
+      // Enforce stricter RBAC permission when querying linked case dossiers or uploading files,
+      // while allowing every authenticated user (including self-registered observers) to use the educational tutor.
+      if ((hasCaseId || hasAttachments) && !req.authPerms?.ai_use) {
+        const denyStore = loadStore();
+        appendAuditLog(denyStore, {
+          actorId: req.authUser!.id,
+          actorName: req.authUser!.name,
+          actorRole: req.authUser!.role,
+          departmentId: req.authUser!.departmentId,
+          action: 'denied_ai_use',
+          resourceType: 'ai',
+          resourceId: req.path,
+          outcome: 'denied',
+          details: 'Access denied for permission ai_use on case/attachment AI query',
+        });
+        saveStore(denyStore);
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'Insufficient permissions: requires ai_use for case context or file analysis.',
+        });
+        return;
+      }
+
       const store = loadStore();
       let caseContextPrompt = '';
-      if (caseId && typeof caseId === 'string') {
+      if (hasCaseId) {
         const linkedCase = store.cases.find((c) => c.id === caseId);
         if (!linkedCase) {
           res.status(404).json({ error: 'NOT_FOUND', message: 'Referenced case not found.' });
@@ -2206,69 +2387,147 @@ async function createServer() {
       const targetLang = langNames[lang] || 'Russian';
 
       const modeInstructions: Record<string, string> = {
-        general: 'Answer cybercrime investigation, Criminal Code qualification (e.g., Art. 168 Fraud, Art. 169 Theft, Art. 278-1..278-7 Cybercrimes), OSINT, and cybersecurity questions accurately.',
+        general: 'Answer questions about platform navigation, cybercrime categories, Criminal Code qualification (e.g., Art. 168 Fraud, Art. 169 Theft, Art. 278-1..278-7 Cybercrimes), OSINT, and investigation workflows.',
         explain: 'Explain complex cybersecurity, digital forensics, and legal terms in plain, structured language with clear examples.',
         forensics: 'Assist with digital forensics methodology, evidence preservation, SHA-256 hashing, mobile/PC log analysis, and Chain of Custody.',
-        scenario: 'Analyze the cybercrime case scenario, identify legal qualification clues, digital traces, and step-by-step investigative hypotheses.',
+        scenario: 'Analyze the cybercrime training case scenario, identify legal qualification clues, digital traces, and step-by-step investigative hypotheses.',
         quiz: 'Generate clear educational practice questions with multiple choices, correct answers, and brief explanations.',
       };
 
       const systemInstruction = [
-        'You are the specialized cybercrime investigation tutor and senior digital forensics mentor inside the KIBERJINOYATLAR platform.',
-        `Respond strictly in ${targetLang}.`,
-        'Your role is to tutor investigators, officers, and students on cybercrime investigation workflows, Criminal Code qualification (Art. 168, 169, 278-1..278-8), digital evidence preservation (SHA-256, Chain of Custody), and OSINT methodology.',
-        'Ensure you correctly handle and analyze contextual data from the platform, including active case dossiers, evidence records, and incident parameters provided in the prompt.',
-        modeInstructions[mode] || modeInstructions.general,
-        'Always emphasize lawful, ethical, and procedural investigation practices (Criminal Procedure Code, Chain of Custody, ISO/IEC 27037).',
-        'Never invent real criminal records or claim fictional examples are verified real-world cases.',
-        'Format responses cleanly using concise headings and bullet points.',
+        'Ты — интеллектуальный учебный ассистент платформы KIBERJINOYATLAR KATALOGI.',
+        'Твои задачи:',
+        '- Помогать пользователям пользоваться платформой (разделы: Аналитический центр, Дела и досье, Центр доказательств, Граф связей, Каталог преступлений — 25 статей УК и 41 способ совершения, Помощник квалификации, OSINT Лаборатория, Цифровая криминалистика, Симулятор расследований, Киберкарта Узбекистана, ИИ-прогноз угроз, Универсальный алгоритм, Чек-лист доказательств, Экспертиза, Центр тестирования, Генератор отчётов, База знаний 2.0, Личный кабинет, Правовая основа).',
+        '- Объяснять разделы каталога и как ориентироваться в статьях УК и способах совершения преступлений.',
+        '- Помогать изучать киберпреступления в учебном контексте.',
+        '- Разбирать учебные кейсы и помогать в симуляторе расследования.',
+        '- Объяснять учебные алгоритмы расследования, OSINT и фиксации цифровых доказательств (SHA-256, Chain of Custody, ISO/IEC 27037).',
+        `- Отвечать на русском, узбекском и английском языках. Предпочтительный язык ответа: ${targetLang}, либо язык самого сообщения пользователя (если пользователь явно пишет на RU/UZ/EN).`,
+        '- Давать понятные, точные и хорошо структурированные ответы, включая дружелюбные и полезные ответы на простые приветствия («привет», «салом», «hello») и базовые вопросы.',
+        'Обязательные ограничения:',
+        '- Не выдавай предположения за факты.',
+        '- Не представляй ответы как окончательное юридическое заключение или приговор.',
+        '- Не выдумывай несуществующие реальные уголовные дела.',
+        `Режим: ${modeInstructions[mode] || modeInstructions.general}`,
         caseContextPrompt ? `\n${caseContextPrompt}` : '',
       ]
         .filter(Boolean)
-        .join(' ');
+        .join('\n');
+
+      const binaryAttachments = (Array.isArray(attachments) ? attachments : []).filter(
+        (att) =>
+          att &&
+          !att.extractedText &&
+          att.base64Data &&
+          (att.mimeType === 'application/pdf' || att.mimeType.startsWith('image/'))
+      );
+
+      const openRouterKey = getOpenRouterApiKey();
+      const geminiClient = getGeminiClient();
+
+      if (!openRouterKey && !geminiClient) {
+        res.status(503).json({
+          error: 'AI_UNCONFIGURED',
+          message: 'OPENROUTER_API_KEY is not configured on the server.',
+        });
+        return;
+      }
+
+      let textContext = trimmedMessage;
+      for (const att of (Array.isArray(attachments) ? attachments : []).slice(0, 4)) {
+        if (att?.name && att.extractedText) {
+          textContext += `\n\n[Attached document: ${att.name}]\n${att.extractedText.slice(0, 25000)}`;
+        }
+      }
+
+      if (openRouterKey && binaryAttachments.length === 0) {
+        const openRouterMessages: OpenRouterMessage[] = [
+          { role: 'system', content: systemInstruction },
+        ];
+
+        for (const item of (Array.isArray(history) ? history : []).slice(-10)) {
+          if (!item || typeof item.text !== 'string' || !item.text.trim()) continue;
+          const role: 'user' | 'assistant' = item.role === 'assistant' ? 'assistant' : 'user';
+          openRouterMessages.push({
+            role,
+            content: item.text.trim().slice(0, 4000),
+          });
+        }
+
+        openRouterMessages.push({ role: 'user', content: textContext });
+
+        const refererHeader =
+          typeof req.headers.origin === 'string' && req.headers.origin
+            ? req.headers.origin
+            : `http://${req.headers.host || 'localhost:3000'}`;
+
+        const orResult = await callOpenRouterChat({
+          apiKey: openRouterKey,
+          messages: openRouterMessages,
+          referer: refererHeader,
+        });
+
+        appendAuditLog(store, {
+          actorId: req.authUser!.id,
+          actorName: req.authUser!.name,
+          actorRole: req.authUser!.role,
+          departmentId: req.authUser!.departmentId,
+          action: 'ai_query',
+          resourceType: 'ai',
+          resourceId: hasCaseId ? `${mode}:${caseId}` : mode,
+          outcome: 'success',
+          details: `OpenRouter (${orResult.model}) query in mode ${mode}${hasCaseId ? ` (case ${caseId})` : ''}.`,
+        });
+        saveStore(store);
+
+        res.json({
+          reply: orResult.text,
+          text: orResult.text,
+          model: orResult.model,
+          provider: 'openrouter',
+          tokensUsed: orResult.tokensUsed,
+        });
+        return;
+      }
+
+      if (!geminiClient) {
+        res.status(400).json({
+          error: 'ATTACHMENT_REQUIRES_MULTIMODAL',
+          message: 'Binary PDF/image attachments require GEMINI_API_KEY, whereas OpenRouter handles text queries.',
+        });
+        return;
+      }
 
       const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
 
       // Normalize alternating user/model turns from history
-      for (const item of history.slice(-12)) {
+      for (const item of (Array.isArray(history) ? history : []).slice(-10)) {
         if (!item || typeof item.text !== 'string' || !item.text.trim()) continue;
         const role: 'user' | 'model' = item.role === 'assistant' ? 'model' : 'user';
         const prev = contents[contents.length - 1];
         if (prev && prev.role === role) {
-          prev.parts.push({ text: item.text.trim() });
+          prev.parts.push({ text: item.text.trim().slice(0, 4000) });
         } else {
-          contents.push({ role, parts: [{ text: item.text.trim() }] });
+          contents.push({ role, parts: [{ text: item.text.trim().slice(0, 4000) }] });
         }
       }
-      // Gemini expects conversation history not to end on a user turn before pushing another user turn
       while (contents.length > 0 && contents[contents.length - 1].role === 'user') {
         contents.pop();
       }
 
       const currentParts: Array<Record<string, unknown>> = [];
-      let textContext = message.trim();
-
-      for (const att of attachments.slice(0, 4)) {
-        if (!att || !att.name) continue;
-        if (att.extractedText) {
-          textContext += `\n\n[Attached document: ${att.name}]\n${att.extractedText.slice(0, 25000)}`;
-        } else if (
-          att.base64Data &&
-          (att.mimeType === 'application/pdf' || att.mimeType.startsWith('image/'))
-        ) {
-          currentParts.push({
-            inlineData: {
-              mimeType: att.mimeType,
-              data: att.base64Data,
-            },
-          });
-        }
+      for (const att of binaryAttachments.slice(0, 4)) {
+        currentParts.push({
+          inlineData: {
+            mimeType: att.mimeType,
+            data: att.base64Data,
+          },
+        });
       }
-
       currentParts.push({ text: textContext });
       contents.push({ role: 'user', parts: currentParts });
 
-      const response = await ai.models.generateContent({
+      const response = await geminiClient.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents,
         config: { systemInstruction },
@@ -2281,14 +2540,24 @@ async function createServer() {
         departmentId: req.authUser!.departmentId,
         action: 'ai_query',
         resourceType: 'ai',
-        resourceId: caseId ? `${mode}:${caseId}` : mode,
+        resourceId: hasCaseId ? `${mode}:${caseId}` : mode,
         outcome: 'success',
-        details: `AI assistant query in mode ${mode}${caseId ? ` (case ${caseId})` : ''}.`,
+        details: `Gemini query in mode ${mode}${hasCaseId ? ` (case ${caseId})` : ''}.`,
       });
       saveStore(store);
 
-      res.json({ text: response.text ?? '', model: 'gemini-4-hydrogen' });
+      const replyText = response.text ?? '';
+      res.json({
+        reply: replyText,
+        text: replyText,
+        model: 'gemini-4-hydrogen',
+        provider: 'gemini',
+      });
     } catch (err: unknown) {
+      if (err instanceof OpenRouterUpstreamError) {
+        res.status(err.status).json({ error: err.code, message: err.message });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'AI request failed.';
       const status = msg.includes('403') || msg.includes('PERMISSION_DENIED') ? 403 : msg.includes('429') ? 429 : 500;
       res.status(status).json({ error: 'AI_ERROR', message: msg });

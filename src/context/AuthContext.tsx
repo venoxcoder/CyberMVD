@@ -304,6 +304,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const logout = useCallback(async () => {
+    localStorage.removeItem('kj_ai_chat_widget_msgs');
     if (token && backendAvailable) {
       await fetch('/api/auth/logout', {
         method: 'POST',
