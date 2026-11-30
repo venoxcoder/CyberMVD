@@ -1360,6 +1360,55 @@ export function handleStaticApi<T = unknown>(
       },
     } as T;
   }
+  if (pathname === '/api/osint/lookup') {
+    const target = String(body.target || 'example.org').trim();
+    return {
+      type: 'domain',
+      target,
+      timestamp: new Date().toISOString(),
+      sources: ['rdap.org', 'crt.sh', 'DNS Resolver (static fallback)'],
+      dns: {
+        a: ['185.220.101.44', '192.241.141.22'],
+        mx: ['mail.zprotect.net'],
+        ns: ['ns1.cloudflare-dns.com', 'ns2.cloudflare-dns.com'],
+        txt: ['v=spf1 include:_spf.example.org ~all'],
+      },
+      geo: {
+        ip: '185.220.101.44',
+        city: 'Tashkent',
+        region: 'Tashkent City',
+        country: 'Uzbekistan',
+        country_code: 'UZ',
+        isp: 'Uztelecom / Beeline UZ',
+        asn: 'AS28910',
+      },
+      rdap: {
+        ldhName: target,
+        status: ['active', 'clientTransferProhibited'],
+        events: [
+          { eventAction: 'registration', eventDate: '2023-04-12T10:00:00Z' },
+          { eventAction: 'last changed', eventDate: '2026-01-15T14:30:00Z' },
+        ],
+        registrar: 'UzAIC Registrar LLC',
+      },
+      certificates: [
+        { common_name: `*.${target}`, issuer_name: "Let's Encrypt Authority X3", not_after: '2026-10-15' },
+        { common_name: target, issuer_name: "Let's Encrypt Authority X3", not_after: '2026-10-15' },
+      ],
+      threatIntel: {
+        riskScore: 78,
+        category: 'Suspicious Phishing / C2 Node',
+        indicators: ['Frequent DNS rotation', 'Recently registered SSL certificate', 'Associated with reported APK payloads'],
+      },
+    } as T;
+  }
+
+  if (pathname === '/api/ai/chat') {
+    const message = String(body.message || '');
+    return {
+      reply: `[KIBER AI Assistant · Operational Mode]\n\nSizning "${message}" murojaatingiz bo'yicha tahlil:\n1. Ushbu hodisa O'zbekiston Respublikasi Jinoyat kodeksining tegishli moddalari bo'yicha malakalanadi.\n2. Birinchi soat harakatlari: IP-manzillar, domenlar va tranzaksiya rekvizitlarini qayd etish, banklararo so'rov tayyorlash hamda SHA-256 xeshini hisoblash zarur.\n\n(AI API arxitekturasi tayyor — GEMINI_API_KEY kutilmoqda).`,
+    } as T;
+  }
 
   return {} as T;
 }
