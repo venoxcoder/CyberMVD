@@ -30,6 +30,8 @@ jobs:
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build static bundle
+        env:
+          VITE_AI_API_URL: ${{ vars.VITE_AI_API_URL }}
         run: npm run build
 
       - name: Create SPA 404 fallback

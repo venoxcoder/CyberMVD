@@ -29,8 +29,87 @@ export class AIChatApiError extends Error {
   }
 }
 
+const BACKEND_URL_STORAGE_KEY = 'kj_ai_backend_url';
+
+export function normalizeAiBackendUrl(raw: string): string {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) return '';
+  return trimmed
+    .replace(/\/api\/ai\/public-chat$/i, '')
+    .replace(/\/api\/ai\/chat$/i, '')
+    .replace(/\/api\/health$/i, '')
+    .replace(/\/+$/, '');
+}
+
+export function getConfiguredAiBackendUrl(): string {
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(BACKEND_URL_STORAGE_KEY) || '';
+      const normSaved = normalizeAiBackendUrl(saved);
+      if (normSaved) return normSaved;
+    } catch {
+      // Ignore storage access failures
+    }
+  }
+  const envUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? String((import.meta.env as Record<string, string | undefined>).VITE_AI_API_URL || '')
+      : '';
+  return normalizeAiBackendUrl(envUrl);
+}
+
+export function setConfiguredAiBackendUrl(raw: string): string {
+  const normalized = normalizeAiBackendUrl(raw);
+  if (typeof window !== 'undefined') {
+    try {
+      if (normalized) {
+        window.localStorage.setItem(BACKEND_URL_STORAGE_KEY, normalized);
+      } else {
+        window.localStorage.removeItem(BACKEND_URL_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage failures
+    }
+  }
+  return normalized;
+}
+
+export async function checkAiBackendHealth(token?: string | null): Promise<{
+  reachable: boolean;
+  aiConfigured: boolean;
+  model?: string;
+}> {
+  const isStaticMode = !token || token === 'static-demo-token';
+  const baseUrl = getConfiguredAiBackendUrl();
+  const healthUrl = isStaticMode ? (baseUrl ? `${baseUrl}/api/health` : '') : '/api/health';
+
+  if (!healthUrl) {
+    return { reachable: false, aiConfigured: false };
+  }
+
+  try {
+    const res = await fetch(healthUrl, { method: 'GET' });
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) {
+      return { reachable: false, aiConfigured: false };
+    }
+    const data = (await res.json()) as { aiConfigured?: boolean; model?: string };
+    return {
+      reachable: true,
+      aiConfigured: Boolean(data.aiConfigured),
+      model: data.model,
+    };
+  } catch {
+    return { reachable: false, aiConfigured: false };
+  }
+}
+
 /**
- * API service layer for AIChatWidget interacting exclusively with our backend (/api/ai/chat).
+ * API service layer for AIChatWidget & AiAssistantPage.
+ * Routes through our Express backend (/api/ai/chat) when authenticated,
+ * or through the configured remote backend / serverless endpoint (/api/ai/public-chat)
+ * when running on static hosting such as GitHub Pages.
  * Secrets such as OPENROUTER_API_KEY remain strictly on the server.
  */
 export async function sendAIChatMessage(
@@ -46,16 +125,41 @@ export async function sendAIChatMessage(
     );
   }
 
+  const hasLiveSession = Boolean(token && token !== 'static-demo-token');
+  const remoteBase = getConfiguredAiBackendUrl();
+
+  let endpoint = '/api/ai/chat';
+  let bodyToSend: AIChatMessagePayload = payload;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+
+  if (hasLiveSession) {
+    endpoint = '/api/ai/chat';
+    headers.Authorization = `Bearer ${token}`;
+  } else if (remoteBase) {
+    endpoint = `${remoteBase}/api/ai/public-chat`;
+    bodyToSend = {
+      message: payload.message,
+      mode: payload.mode,
+      lang: payload.lang,
+      history: payload.history,
+    };
+  } else {
+    throw new AIChatApiError(
+      'Сайт запущен в статическом режиме (GitHub Pages). Укажите URL backend-сервера или serverless-прокси с OPENROUTER_API_KEY.',
+      503,
+      'AI_BACKEND_URL_REQUIRED'
+    );
+  }
+
   let res: Response;
   try {
-    res = await fetch('/api/ai/chat', {
+    res = await fetch(endpoint, {
       method: 'POST',
       signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify(payload),
+      headers,
+      body: JSON.stringify(bodyToSend),
     });
   } catch (err: unknown) {
     if (err instanceof Error && err.name === 'AbortError') {
@@ -71,7 +175,7 @@ export async function sendAIChatMessage(
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
     throw new AIChatApiError(
-      'Серверный endpoint /api/ai/chat недоступен. Запустите backend-сервер с OPENROUTER_API_KEY.',
+      'Серверный endpoint /api/ai/chat недоступен. Проверьте адрес backend или serverless-функции с OPENROUTER_API_KEY.',
       503,
       'BACKEND_UNAVAILABLE'
     );

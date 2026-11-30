@@ -367,12 +367,88 @@ interface ChatHistoryItem {
   text: string;
 }
 
+const publicAiHits = new Map<string, { count: number; resetAt: number }>();
+
+function isPublicAiRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = publicAiHits.get(ip);
+  if (!entry || now > entry.resetAt) {
+    publicAiHits.set(ip, { count: 1, resetAt: now + 60_000 });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > 25;
+}
+
+function buildTutorSystemInstruction(params: {
+  mode: string;
+  lang: string;
+  caseContextPrompt?: string;
+}): string {
+  const langNames: Record<string, string> = {
+    uz: 'Uzbek (Latin script)',
+    ru: 'Russian',
+    en: 'English',
+  };
+  const targetLang = langNames[params.lang] || 'Russian';
+
+  const modeInstructions: Record<string, string> = {
+    general: 'Answer questions about platform navigation, cybercrime categories, Criminal Code qualification (e.g., Art. 168 Fraud, Art. 169 Theft, Art. 278-1..278-7 Cybercrimes), OSINT, and investigation workflows.',
+    explain: 'Explain complex cybersecurity, digital forensics, and legal terms in plain, structured language with clear examples.',
+    forensics: 'Assist with digital forensics methodology, evidence preservation, SHA-256 hashing, mobile/PC log analysis, and Chain of Custody.',
+    scenario: 'Analyze the cybercrime training case scenario, identify legal qualification clues, digital traces, and step-by-step investigative hypotheses.',
+    quiz: 'Generate clear educational practice questions with multiple choices, correct answers, and brief explanations.',
+  };
+
+  return [
+    'Ты — интеллектуальный учебный ассистент платформы KIBERJINOYATLAR KATALOGI.',
+    'Твои задачи:',
+    '- Помогать пользователям пользоваться платформой (разделы: Аналитический центр, Дела и досье, Центр доказательств, Граф связей, Каталог преступлений — 25 статей УК и 41 способ совершения, Помощник квалификации, OSINT Лаборатория, Цифровая криминалистика, Симулятор расследований, Киберкарта Узбекистана, ИИ-прогноз угроз, Универсальный алгоритм, Чек-лист доказательств, Экспертиза, Центр тестирования, Генератор отчётов, База знаний 2.0, Личный кабинет, Правовая основа).',
+    '- Объяснять разделы каталога и как ориентироваться в статьях УК и способах совершения преступлений.',
+    '- Помогать изучать киберпреступления в учебном контексте.',
+    '- Разбирать учебные кейсы и помогать в симуляторе расследования.',
+    '- Объяснять учебные алгоритмы расследования, OSINT и фиксации цифровых доказательств (SHA-256, Chain of Custody, ISO/IEC 27037).',
+    `- Отвечать на русском, узбекском и английском языках. Предпочтительный язык ответа: ${targetLang}, либо язык самого сообщения пользователя (если пользователь явно пишет на RU/UZ/EN).`,
+    '- Давать понятные, точные и хорошо структурированные ответы, включая дружелюбные и полезные ответы на простые приветствия («привет», «салом», «hello») и базовые вопросы.',
+    'Обязательные ограничения:',
+    '- Не выдавай предположения за факты.',
+    '- Не представляй ответы как окончательное юридическое заключение или приговор.',
+    '- Не выдумывай несуществующие реальные уголовные дела.',
+    `Режим: ${modeInstructions[params.mode] || modeInstructions.general}`,
+    params.caseContextPrompt ? `\n${params.caseContextPrompt}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 async function createServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const extraAllowed = (process.env.CORS_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const isAllowedCors =
+      origin.endsWith('.github.io') ||
+      origin.startsWith('http://localhost:') ||
+      origin.startsWith('http://127.0.0.1:') ||
+      extraAllowed.includes(origin);
+
+    if (origin && isAllowedCors) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
     next();
   });
   app.use(express.json({ limit: '15mb' }));
@@ -2302,7 +2378,127 @@ async function createServer() {
     res.json({ rolePermissions: store.rolePermissions });
   });
 
-  /* ======================== AI & OSINT (AUTHENTICATED + PERMISSIONED) ======================== */
+  /* ======================== AI & OSINT (AUTHENTICATED + PUBLIC STATELESS PROXY) ======================== */
+
+  app.post('/api/ai/public-chat', async (req: Request, res: ExpressResponse) => {
+    try {
+      const clientIp =
+        (typeof req.headers['x-forwarded-for'] === 'string'
+          ? req.headers['x-forwarded-for'].split(',')[0].trim()
+          : '') ||
+        req.socket.remoteAddress ||
+        'unknown';
+
+      if (isPublicAiRateLimited(clientIp)) {
+        res.status(429).json({
+          error: 'OPENROUTER_429',
+          message: 'Превышен лимит запросов к ИИ. Подождите минуту и повторите попытку.',
+        });
+        return;
+      }
+
+      const {
+        message,
+        mode = 'general',
+        lang = 'ru',
+        history = [],
+      } = req.body as {
+        message?: string;
+        mode?: string;
+        lang?: string;
+        history?: ChatHistoryItem[];
+      };
+
+      if (!message || typeof message !== 'string' || !message.trim()) {
+        res.status(400).json({ error: 'INVALID_INPUT', message: 'Message is required.' });
+        return;
+      }
+
+      const openRouterKey = getOpenRouterApiKey();
+      const geminiClient = getGeminiClient();
+
+      if (!openRouterKey && !geminiClient) {
+        res.status(503).json({
+          error: 'AI_UNCONFIGURED',
+          message: 'OPENROUTER_API_KEY is not configured on the server.',
+        });
+        return;
+      }
+
+      const systemInstruction = buildTutorSystemInstruction({ mode, lang });
+      const trimmedMessage = message.trim().slice(0, 12000);
+
+      if (openRouterKey) {
+        const openRouterMessages: OpenRouterMessage[] = [
+          { role: 'system', content: systemInstruction },
+        ];
+        for (const item of (Array.isArray(history) ? history : []).slice(-10)) {
+          if (!item || typeof item.text !== 'string' || !item.text.trim()) continue;
+          openRouterMessages.push({
+            role: item.role === 'assistant' ? 'assistant' : 'user',
+            content: item.text.trim().slice(0, 4000),
+          });
+        }
+        openRouterMessages.push({ role: 'user', content: trimmedMessage });
+
+        const refererHeader =
+          typeof req.headers.origin === 'string' && req.headers.origin
+            ? req.headers.origin
+            : `http://${req.headers.host || 'localhost:3000'}`;
+
+        const orResult = await callOpenRouterChat({
+          apiKey: openRouterKey,
+          messages: openRouterMessages,
+          referer: refererHeader,
+        });
+
+        res.json({
+          reply: orResult.text,
+          text: orResult.text,
+          model: orResult.model,
+          provider: 'openrouter',
+          tokensUsed: orResult.tokensUsed,
+        });
+        return;
+      }
+
+      const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
+      for (const item of (Array.isArray(history) ? history : []).slice(-10)) {
+        if (!item || typeof item.text !== 'string' || !item.text.trim()) continue;
+        const role: 'user' | 'model' = item.role === 'assistant' ? 'model' : 'user';
+        const prev = contents[contents.length - 1];
+        if (prev && prev.role === role) {
+          prev.parts.push({ text: item.text.trim().slice(0, 4000) });
+        } else {
+          contents.push({ role, parts: [{ text: item.text.trim().slice(0, 4000) }] });
+        }
+      }
+      while (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+        contents.pop();
+      }
+      contents.push({ role: 'user', parts: [{ text: trimmedMessage }] });
+
+      const response = await geminiClient!.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents,
+        config: { systemInstruction },
+      });
+      const replyText = response.text ?? '';
+      res.json({
+        reply: replyText,
+        text: replyText,
+        model: 'gemini-4-hydrogen',
+        provider: 'gemini',
+      });
+    } catch (err: unknown) {
+      if (err instanceof OpenRouterUpstreamError) {
+        res.status(err.status).json({ error: err.code, message: err.message });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'AI request failed.';
+      res.status(500).json({ error: 'AI_ERROR', message: msg });
+    }
+  });
 
   app.post('/api/ai/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
@@ -2379,40 +2575,11 @@ async function createServer() {
         ].join('\n');
       }
 
-      const langNames: Record<string, string> = {
-        uz: 'Uzbek (Latin script)',
-        ru: 'Russian',
-        en: 'English',
-      };
-      const targetLang = langNames[lang] || 'Russian';
-
-      const modeInstructions: Record<string, string> = {
-        general: 'Answer questions about platform navigation, cybercrime categories, Criminal Code qualification (e.g., Art. 168 Fraud, Art. 169 Theft, Art. 278-1..278-7 Cybercrimes), OSINT, and investigation workflows.',
-        explain: 'Explain complex cybersecurity, digital forensics, and legal terms in plain, structured language with clear examples.',
-        forensics: 'Assist with digital forensics methodology, evidence preservation, SHA-256 hashing, mobile/PC log analysis, and Chain of Custody.',
-        scenario: 'Analyze the cybercrime training case scenario, identify legal qualification clues, digital traces, and step-by-step investigative hypotheses.',
-        quiz: 'Generate clear educational practice questions with multiple choices, correct answers, and brief explanations.',
-      };
-
-      const systemInstruction = [
-        'Ты — интеллектуальный учебный ассистент платформы KIBERJINOYATLAR KATALOGI.',
-        'Твои задачи:',
-        '- Помогать пользователям пользоваться платформой (разделы: Аналитический центр, Дела и досье, Центр доказательств, Граф связей, Каталог преступлений — 25 статей УК и 41 способ совершения, Помощник квалификации, OSINT Лаборатория, Цифровая криминалистика, Симулятор расследований, Киберкарта Узбекистана, ИИ-прогноз угроз, Универсальный алгоритм, Чек-лист доказательств, Экспертиза, Центр тестирования, Генератор отчётов, База знаний 2.0, Личный кабинет, Правовая основа).',
-        '- Объяснять разделы каталога и как ориентироваться в статьях УК и способах совершения преступлений.',
-        '- Помогать изучать киберпреступления в учебном контексте.',
-        '- Разбирать учебные кейсы и помогать в симуляторе расследования.',
-        '- Объяснять учебные алгоритмы расследования, OSINT и фиксации цифровых доказательств (SHA-256, Chain of Custody, ISO/IEC 27037).',
-        `- Отвечать на русском, узбекском и английском языках. Предпочтительный язык ответа: ${targetLang}, либо язык самого сообщения пользователя (если пользователь явно пишет на RU/UZ/EN).`,
-        '- Давать понятные, точные и хорошо структурированные ответы, включая дружелюбные и полезные ответы на простые приветствия («привет», «салом», «hello») и базовые вопросы.',
-        'Обязательные ограничения:',
-        '- Не выдавай предположения за факты.',
-        '- Не представляй ответы как окончательное юридическое заключение или приговор.',
-        '- Не выдумывай несуществующие реальные уголовные дела.',
-        `Режим: ${modeInstructions[mode] || modeInstructions.general}`,
-        caseContextPrompt ? `\n${caseContextPrompt}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
+      const systemInstruction = buildTutorSystemInstruction({
+        mode,
+        lang,
+        caseContextPrompt,
+      });
 
       const binaryAttachments = (Array.isArray(attachments) ? attachments : []).filter(
         (att) =>

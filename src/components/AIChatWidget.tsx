@@ -13,6 +13,7 @@ import {
   Radio,
   RotateCcw,
   Send,
+  Server,
   Sparkles,
   Square,
   Volume2,
@@ -23,7 +24,10 @@ import {
 import { useAuth } from '../context/AuthContext';
 import {
   AIChatApiError,
+  checkAiBackendHealth,
+  getConfiguredAiBackendUrl,
   sendAIChatMessage,
+  setConfiguredAiBackendUrl,
   synthesizeTTS,
   transcribeAudio,
 } from '../services/aiChatService';
@@ -113,9 +117,13 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
   route,
   onToast,
 }) => {
-  const { user, token, aiConfigured: ctxAiConfigured, apiFetch } = useAuth();
+  const { user, token, aiConfigured: ctxAiConfigured, backendAvailable, apiFetch } = useAuth();
+  const isStaticHost = !backendAvailable || !token || token === 'static-demo-token';
   const [open, setOpen] = useState(false);
   const [aiConfigured, setAiConfigured] = useState(ctxAiConfigured);
+  const [showServerConfig, setShowServerConfig] = useState(false);
+  const [serverUrlInput, setServerUrlInput] = useState(() => getConfiguredAiBackendUrl());
+  const [checkingServer, setCheckingServer] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine
   );
@@ -213,14 +221,17 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
   }, [user?.id]);
 
   useEffect(() => {
-    if (!open || !token) return;
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then((d) => setAiConfigured(Boolean(d?.aiConfigured)))
-      .catch(() => {});
-    apiFetch<{ cases: CaseRecord[] }>('/api/cases')
-      .then((d) => setAccessibleCases(d.cases || []))
-      .catch(() => {});
+    if (!open) return;
+    void checkAiBackendHealth(token).then((h) => {
+      if (h.reachable) {
+        setAiConfigured(h.aiConfigured);
+      }
+    });
+    if (token) {
+      apiFetch<{ cases: CaseRecord[] }>('/api/cases')
+        .then((d) => setAccessibleCases(d.cases || []))
+        .catch(() => {});
+    }
   }, [open, token, apiFetch]);
 
   useEffect(() => {
@@ -566,6 +577,19 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
           ),
         };
       }
+      if (err.code === 'AI_BACKEND_URL_REQUIRED') {
+        return {
+          code: err.code,
+          status: 503,
+          retryPrompt,
+          message: tr(
+            lang,
+            'GitHub Pages statik rejimda ishlayapti. Haqiqiy AI uchun server/serverless endpoint manzilini ulang (API kalit serverda saqlanadi).',
+            'Сайт открыт на статическом хостинге (GitHub Pages). Укажите URL backend-сервера или serverless-прокси с OPENROUTER_API_KEY.',
+            'Static hosting detected (GitHub Pages). Connect your backend or serverless proxy URL with OPENROUTER_API_KEY.'
+          ),
+        };
+      }
       if (err.code === 'BACKEND_UNAVAILABLE') {
         return {
           code: err.code,
@@ -573,9 +597,9 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
           retryPrompt,
           message: tr(
             lang,
-            'Server endpointi (/api/ai/chat) mavjud emas. Statik rejimda AI ishlamaydi — backend serverni ishga tushiring.',
-            'Серверный endpoint (/api/ai/chat) недоступен. Для работы AI через OpenRouter запустите backend-сервер.',
-            'Server endpoint (/api/ai/chat) is unavailable. Start the backend server with OPENROUTER_API_KEY.'
+            'Server endpointi (/api/ai/chat) mavjud emas. Backend server yoki serverless URL manzilini tekshiring.',
+            'Серверный endpoint AI недоступен. Проверьте URL backend-сервера или serverless-прокси.',
+            'AI server endpoint is unavailable. Verify your backend or serverless proxy URL.'
           ),
         };
       }
@@ -685,21 +709,6 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
           'Internetga ulanish yo‘q. Tarmoq tiklangach qayta urinib ko‘ring.',
           'Нет подключения к интернету. Проверьте соединение и повторите попытку.',
           'You appear to be offline. Reconnect and try again.'
-        ),
-      });
-      return;
-    }
-
-    if (!token || token === 'static-demo-token') {
-      setChatError({
-        code: 'BACKEND_UNAVAILABLE',
-        status: 503,
-        retryPrompt: textToSend,
-        message: tr(
-          lang,
-          'Haqiqiy AI uchun faol server sessiyasi va OPENROUTER_API_KEY talab qilinadi.',
-          'Для работы настоящего ИИ через OpenRouter требуется активная серверная сессия и OPENROUTER_API_KEY.',
-          'Real AI requires an active backend server session with OPENROUTER_API_KEY.'
         ),
       });
       return;
@@ -846,6 +855,20 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                   {liveActive ? <PhoneOff className="h-3.5 w-3.5" /> : <PhoneCall className="h-3.5 w-3.5" />}
                   <span>{tr(lang, 'Ovoz', 'Голос', 'Voice')}</span>
                 </button>
+                {isStaticHost && (
+                  <button
+                    type="button"
+                    onClick={() => setShowServerConfig((v) => !v)}
+                    title={tr(lang, 'AI server manzili', 'Настройка URL AI-сервера', 'AI Server URL')}
+                    className={`rounded-lg border p-1.5 transition-colors ${
+                      showServerConfig
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-[var(--line)] bg-[var(--panel)] text-[var(--secondary-text)] hover:border-[var(--accent)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    <Server className="h-3.5 w-3.5" />
+                  </button>
+                )}
                 {(messages.length > 0 || chatError) && (
                   <button
                     type="button"
@@ -1089,6 +1112,90 @@ export const AIChatWidget: React.FC<AIChatWidgetProps> = ({
                 <div className="flex items-center gap-2 rounded-xl border border-[var(--accent)]/30 bg-[var(--panel2)] px-3 py-2 text-xs text-[var(--secondary-text)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                   <span>{tr(lang, 'Javob generatsiya qilinmoqda...', 'Генерация ответа...', 'Generating response...')}</span>
+                </div>
+              )}
+
+              {(showServerConfig || chatError?.code === 'AI_BACKEND_URL_REQUIRED') && isStaticHost && (
+                <div className="rounded-xl border border-[var(--accent)]/40 bg-[var(--panel2)] p-3 text-[11px] text-[var(--text)]">
+                  <div className="flex items-center gap-1.5 font-bold text-[var(--accent)]">
+                    <Server className="h-3.5 w-3.5" />
+                    <span>
+                      {tr(
+                        lang,
+                        'AI-server manzili (GitHub Pages)',
+                        'Подключение AI-сервера (GitHub Pages)',
+                        'Connect AI Server (GitHub Pages)'
+                      )}
+                    </span>
+                  </div>
+                  <p className="mt-1 leading-relaxed text-[var(--secondary-text)]">
+                    {tr(
+                      lang,
+                      'OPENROUTER_API_KEY faqat serverda saqlanadi. Vercel, Cloudflare Worker yoki backend URL manzilini kiriting:',
+                      'Ключ OPENROUTER_API_KEY хранится только на сервере. Укажите URL вашего Vercel, Cloudflare Worker или Node-сервера:',
+                      'OPENROUTER_API_KEY stays strictly on your server. Enter your Vercel, Cloudflare Worker, or backend URL:'
+                    )}
+                  </p>
+                  <div className="mt-2 flex items-center gap-1.5">
+                    <input
+                      type="url"
+                      value={serverUrlInput}
+                      onChange={(e) => setServerUrlInput(e.target.value)}
+                      placeholder="https://your-proxy.vercel.app"
+                      className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--input-bg)] px-2 py-1.5 text-[11px] text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={checkingServer}
+                      onClick={async () => {
+                        const saved = setConfiguredAiBackendUrl(serverUrlInput);
+                        setServerUrlInput(saved);
+                        if (!saved) {
+                          setAiConfigured(false);
+                          setShowServerConfig(false);
+                          return;
+                        }
+                        setCheckingServer(true);
+                        const health = await checkAiBackendHealth(token);
+                        setCheckingServer(false);
+                        if (health.reachable && health.aiConfigured) {
+                          setAiConfigured(true);
+                          setShowServerConfig(false);
+                          const pending = chatError?.retryPrompt;
+                          setChatError(null);
+                          onToast(tr(lang, 'AI server ulandi', 'AI-сервер подключен', 'AI server connected'));
+                          if (pending) {
+                            void sendTextMessage(pending, { isRetry: true });
+                          }
+                        } else if (health.reachable && !health.aiConfigured) {
+                          setAiConfigured(false);
+                          onToast(
+                            tr(
+                              lang,
+                              'Server topildi, lekin OPENROUTER_API_KEY sozlanmagan',
+                              'Сервер найден, но не настроен OPENROUTER_API_KEY',
+                              'Server reached, but OPENROUTER_API_KEY is not configured'
+                            )
+                          );
+                        } else {
+                          setAiConfigured(false);
+                          onToast(
+                            tr(
+                              lang,
+                              'Server manziliga ulanib bo‘lmadi',
+                              'Не удалось подключиться к серверу',
+                              'Could not reach server URL'
+                            )
+                          );
+                        }
+                      }}
+                      className="shrink-0 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--accent-ink)] disabled:opacity-50"
+                    >
+                      {checkingServer
+                        ? '...'
+                        : tr(lang, 'Ulash', 'Подключить', 'Connect')}
+                    </button>
+                  </div>
                 </div>
               )}
 

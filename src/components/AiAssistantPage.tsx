@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { getConfiguredAiBackendUrl } from '../services/aiChatService';
 import type { CaseRecord, Lang } from '../types';
 import { t, tr, localizeRecordText } from '../utils/i18n';
 import { logActivity, lsJSON, lsSetJSON } from '../utils/storage';
@@ -855,32 +856,47 @@ export const AiAssistantPage: React.FC<AiAssistantPageProps> = ({
     setAttachment(null);
 
     try {
-      const response = await fetch('/api/ai/chat', {
+      const hasLiveSession = Boolean(token && token !== 'static-demo-token');
+      const remoteBase = getConfiguredAiBackendUrl();
+      const targetUrl = hasLiveSession
+        ? '/api/ai/chat'
+        : remoteBase
+          ? `${remoteBase}/api/ai/public-chat`
+          : '/api/ai/chat';
+
+      const response = await fetch(targetUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(hasLiveSession && token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           lang,
           mode: mode === 'qa' ? 'general' : mode,
-          caseId: selectedCaseId || undefined,
+          caseId: hasLiveSession ? selectedCaseId || undefined : undefined,
           message: promptText || `Analyze attached document: ${activeAttachment?.name || ''}`,
           history: currentSess.messages
             .filter((m) => m.role === 'user' || m.role === 'assistant')
+            .slice(-10)
             .map((m) => ({ role: m.role, text: m.text })),
-          attachments: activeAttachment
-            ? [
-                {
-                  name: activeAttachment.name,
-                  mimeType: activeAttachment.mimeType,
-                  base64Data: activeAttachment.base64,
-                  extractedText: activeAttachment.extractedText,
-                },
-              ]
-            : [],
+          attachments:
+            hasLiveSession && activeAttachment
+              ? [
+                  {
+                    name: activeAttachment.name,
+                    mimeType: activeAttachment.mimeType,
+                    base64Data: activeAttachment.base64,
+                    extractedText: activeAttachment.extractedText,
+                  },
+                ]
+              : [],
         }),
       });
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('NON_JSON_RESPONSE');
+      }
 
       const data = await response.json();
 
@@ -932,10 +948,10 @@ export const AiAssistantPage: React.FC<AiAssistantPageProps> = ({
         role: 'system_notice',
         text:
           lang === 'ru'
-            ? 'Не удалось связаться с серверным маршрутом /api/ai/chat.'
+            ? 'Не удалось связаться с серверным маршрутом AI. На GitHub Pages укажите URL вашего AI-сервера в виджете чата справа внизу или через VITE_AI_API_URL.'
             : lang === 'en'
-              ? 'Could not reach server endpoint /api/ai/chat.'
-              : '/api/ai/chat server manzili bilan bog‘lanib bo‘lmadi.',
+              ? 'Could not reach AI server endpoint. On GitHub Pages, connect your backend URL in the bottom-right AI chat widget or via VITE_AI_API_URL.'
+              : 'AI server manzili bilan bog‘lanib bo‘lmadi. GitHub Pages uchun AI server URL manzilini pastki o‘ng chat vidjetida kiriting.',
         timestamp: new Date().toISOString(),
       };
       persistSessions(
