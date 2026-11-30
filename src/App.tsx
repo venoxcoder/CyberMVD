@@ -19,7 +19,7 @@ import {
 import { DashboardPage } from './components/DashboardPage';
 import { DigitalForensicsPage } from './components/DigitalForensicsPage';
 import { EvidenceCenterPage } from './components/EvidenceCenterPage';
-import { FloatingAiWidget } from './components/FloatingAiWidget';
+import { AIChatWidget } from './components/AIChatWidget';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { IntelligenceGraphPage } from './components/IntelligenceGraphPage';
 import { InteractiveMapPage } from './components/InteractiveMapPage';
@@ -583,7 +583,7 @@ function WorkspaceApp() {
         lang={lang}
       />
 
-      <FloatingAiWidget
+      <AIChatWidget
         lang={lang}
         route={route}
         onNavigate={handleNavigate}

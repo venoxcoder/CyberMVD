@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   CheckSquare,
@@ -46,13 +46,21 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
   onNavigate,
 }) => {
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState<string>('ALL');
   const [viewMode, setViewMode] = useState<'articles' | 'methods'>(
     initialView === 'methods' ? 'methods' : 'articles'
   );
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
   const groups = useMemo(() => Array.from(new Set(ART.map((a) => a.g))), []);
-  const qLower = query.trim().toLowerCase();
+  const qLower = debouncedQuery.trim().toLowerCase();
 
   const filteredArticles = useMemo(() => {
     return ART.filter((a) => {
